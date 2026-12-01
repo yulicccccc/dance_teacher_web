@@ -14,14 +14,17 @@ const segments: Segment[] = Array.from({ length: 3 }, (_, i) => ({
   type: 'dance',
   beats: Array.from({ length: 8 }, (_, beat) => i * 4 + beat * 0.5),
 }))
+const roots: ReturnType<typeof createRoot>[] = []
 
 function setup(
   onConfirmBeatOffset?: (offset: number) => void,
   onShowShortcuts?: () => void,
+  onStepBeat?: (direction: 1 | -1) => void,
 ) {
   const container = document.createElement('div')
   document.body.appendChild(container)
   const root = createRoot(container)
+  roots.push(root)
   const noop = vi.fn()
   act(() => {
     root.render(
@@ -36,11 +39,13 @@ function setup(
         onTogglePlay={noop}
         onPrev={noop}
         onNext={noop}
+        onStepBeat={onStepBeat}
         onMarkLearned={noop}
         learned={false}
         segments={segments}
         onSetA={noop}
         onSetB={noop}
+        onMoveABPoint={noop}
         onClearAB={noop}
         onCompare={noop}
         onConfirmBeatOffset={onConfirmBeatOffset}
@@ -60,6 +65,7 @@ function button(container: HTMLElement, exactText: string) {
 describe('ControlBar loop-redesign contract', () => {
   beforeEach(() => useLessonStore.getState().reset())
   afterEach(() => {
+    act(() => roots.splice(0).forEach((root) => root.unmount()))
     document.body.innerHTML = ''
   })
 
@@ -72,6 +78,21 @@ describe('ControlBar loop-redesign contract', () => {
     act(() => loopButtons[0].dispatchEvent(new MouseEvent('click', { bubbles: true })))
     expect(useLessonStore.getState().loopEnabled).toBe(true)
     expect(loopButtons[0].textContent?.trim()).toBe('循环')
+  })
+
+  it('offers beat buttons independently of the section navigation and loop state', () => {
+    const onStepBeat = vi.fn()
+    const container = setup(undefined, undefined, onStepBeat)
+    const previousSection = container.querySelector('[aria-label="上一节"]') as HTMLButtonElement
+    const previousBeat = container.querySelector('[aria-label="上一拍"]') as HTMLButtonElement
+    const nextBeat = container.querySelector('[aria-label="下一拍"]') as HTMLButtonElement
+    expect(previousSection.disabled).toBe(true)
+    expect(previousBeat.disabled).toBe(false)
+    act(() => previousBeat.click())
+    act(() => nextBeat.click())
+    expect(onStepBeat.mock.calls).toEqual([[-1], [1]])
+    expect(useLessonStore.getState().currentSegment).toBe(1)
+    expect(useLessonStore.getState().loopEnabled).toBe(false)
   })
 
   it('orders the fine-practice modes before the existing three loop modes', () => {
@@ -98,12 +119,12 @@ describe('ControlBar loop-redesign contract', () => {
     expect(container.textContent).toContain('已选 2 节')
   })
 
-  it('shows AB controls only in AB mode and rejects an invalid range', () => {
+  it('keeps AB controls beside the waveform and rejects an invalid range', () => {
     const container = setup()
-    expect(container.textContent).not.toContain('设 A')
-    act(() => useLessonStore.getState().setLoopMode('ab'))
     expect(container.textContent).toContain('设 A')
-    expect(button(container, '循环').disabled).toBe(true)
+    expect(button(container, 'A↔B').disabled).toBe(true)
+    act(() => button(container, '设 A').click())
+    expect(useLessonStore.getState().loopMode).toBe('ab')
     act(() =>
       useLessonStore.getState().setABLoop({
         enabled: false,
@@ -114,6 +135,7 @@ describe('ControlBar loop-redesign contract', () => {
       }),
     )
     expect(button(container, '循环').disabled).toBe(false)
+    expect(button(container, 'A↔B').disabled).toBe(false)
   })
 
   it('keeps video and beat-overlay mirrors independent', () => {

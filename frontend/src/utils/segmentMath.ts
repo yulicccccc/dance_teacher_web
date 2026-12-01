@@ -194,3 +194,16 @@ export function findBeatAt(segments: Segment[], time: number): BeatHit | null {
   }
   return found
 }
+
+/** A/B uses real beats inside the clip, with the media edges as extra anchors. */
+export function resolveABPoint(segments: Segment[], time: number, duration: number, which: 'a' | 'b') {
+  if (!Number.isFinite(time)) return null
+  const hit = findBeatAt(segments, time)
+  if (which === 'a' && (time <= 0 || (hit && time < hit.beatTime))) {
+    return { beatTime: 0, globalBeat: 0 }
+  }
+  if (which === 'b' && Number.isFinite(duration) && duration > 0 && time >= duration) {
+    return { beatTime: duration, globalBeat: 0 }
+  }
+  return hit && Number.isFinite(hit.beatTime) ? hit : null
+}

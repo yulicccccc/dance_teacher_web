@@ -9,21 +9,30 @@ from __future__ import annotations
 
 import inspect
 import json
+import math
 import os
+import tempfile
 import threading
 import uuid
 import wave
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from typing import List, Optional
+from dataclasses import replace
+from pathlib import Path
+from typing import Optional
 
 from ..core.config import LOW_CONFIDENCE_THRESHOLD, TASKS_DIR, ensure_dirs
-from ..models.task import AnalysisTask
-from ..schemas.analysis import Segment
+from ..models.task import AnalysisTask, RhythmCheckpoint
 from . import segmenter
 from .audio_extractor import extract
 from .beat_detector import detect
 from .video_preparer import prepare_for_streaming
+
+
+_UNCHECKED = object()
+
+
+class RhythmConflictError(RuntimeError):
+    """The operation no longer matches the current practice grid."""
 
 
 class TaskManager:
@@ -39,8 +48,17 @@ class TaskManager:
         return os.path.join(self._tasks_dir, f"{task_id}.json")
 
     def _save(self, task: AnalysisTask) -> None:
-        with open(self._path(task.task_id), "w", encoding="utf-8") as fh:
-            json.dump(task.to_dict(), fh, ensure_ascii=False, indent=2)
+        pending = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", dir=self._tasks_dir, suffix=".tmp", delete=False, encoding="utf-8"
+            ) as fh:
+                pending = Path(fh.name)
+                json.dump(task.to_dict(), fh, ensure_ascii=False, indent=2)
+            os.replace(pending, self._path(task.task_id))
+        finally:
+            if pending is not None:
+                pending.unlink(missing_ok=True)
 
     def _load_all(self) -> None:
         if not os.path.isdir(self._tasks_dir):
@@ -49,9 +67,37 @@ class TaskManager:
             if name.endswith(".json"):
                 try:
                     with open(os.path.join(self._tasks_dir, name), "r", encoding="utf-8") as fh:
-                        self._tasks[name[:-5]] = AnalysisTask.from_dict(json.load(fh))
+                        task = AnalysisTask.from_dict(json.load(fh))
+                    task.video_path = self._local_media_path(task.video_path, "uploads")
+                    task.wav_path = self._local_media_path(task.wav_path, "wav")
+                    self._tasks[name[:-5]] = task
                 except Exception:
                     continue
+
+    def _local_media_path(self, stored_path: Optional[str], directory: str) -> Optional[str]:
+        """Resolve missing Docker media paths for native startup, in memory only.
+
+        The configured tasks directory and its media siblings share one data
+        root. Existing paths remain authoritative; only legacy Docker paths
+        with safe relative components and an existing local file are adopted.
+        """
+        if not stored_path or os.path.isfile(stored_path):
+            return stored_path
+        prefix = f"/app/data/{directory}/"
+        if not stored_path.startswith(prefix):
+            return stored_path
+        parts = stored_path[len(prefix):].split("/")
+        if any(part in {"", ".", ".."} for part in parts):
+            return stored_path
+        media_root = Path(self._tasks_dir).resolve().parent / directory
+        try:
+            candidate = media_root.joinpath(*parts).resolve(strict=True)
+            candidate.relative_to(media_root)
+            if candidate.is_file():
+                return str(candidate)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        return stored_path
 
     # ---- lifecycle ---------------------------------------------------
     def create_task(
@@ -89,6 +135,8 @@ class TaskManager:
             task.beat_times = []
             task.segments = []
             task.beat_low_confidence = False
+            task.rhythm_checkpoint = None
+            task.rhythm_revision = str(uuid.uuid4())
             self._save(task)
         threading.Thread(target=self._run_pipeline, args=(task_id,), daemon=True).start()
         return True
@@ -99,6 +147,8 @@ class TaskManager:
         mode: str,
         first_beat_time: Optional[float] = None,
         bpm: Optional[float] = None,
+        *,
+        expected_revision: object = _UNCHECKED,
     ) -> Optional[AnalysisTask]:
         """Re-derive segments using one of the fallback strategies.
 
@@ -109,48 +159,86 @@ class TaskManager:
           - ``manual_first_beat``: re-grid anchored on a user-supplied first beat.
           - ``auto``: re-run beat detection on the stored audio.
         """
-        task = self._tasks.get(task_id)
-        if task is None:
-            return None
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return None
+            revision = task.rhythm_revision
+            if task.status != "done" or (
+                expected_revision is not _UNCHECKED and expected_revision != revision
+            ):
+                raise RhythmConflictError("拍点已变化或分析尚未完成，请刷新课程后重试")
+            next_bpm, next_confidence = task.bpm, task.confidence
+            duration, wav_path = task.duration, task.wav_path
 
         if mode == "fixed120":
-            beats = segmenter.generate_fixed_beats(task.duration, 120.0)
-            task.bpm = 120.0
-            task.confidence = 1.0
+            beats = segmenter.generate_fixed_beats(duration, 120.0)
+            next_bpm, next_confidence = 120.0, 1.0
         elif mode == "fixedBpm":
             # The router already returns 422 for an out-of-range value; this is a
             # defensive second check so the service can never build a degenerate
             # (or None) grid if called directly.
-            if bpm is None or bpm < 40 or bpm > 300:
+            if bpm is None or not math.isfinite(bpm) or bpm < 40 or bpm > 300:
                 raise ValueError("BPM 需在 40–300 之间")
-            beats = segmenter.generate_fixed_beats(task.duration, float(bpm))
-            task.bpm = float(bpm)
-            task.confidence = 1.0
+            beats = segmenter.generate_fixed_beats(duration, float(bpm))
+            next_bpm, next_confidence = float(bpm), 1.0
         elif mode == "manual_first_beat":
             if first_beat_time is None:
                 raise ValueError("manual_first_beat 模式需要提供 firstBeatTime")
+            if not math.isfinite(first_beat_time) or not 0 <= first_beat_time < duration:
+                raise ValueError("第一拍必须在视频开头到结尾之间（不含结尾）")
             beats = segmenter.generate_from_first_beat(
-                first_beat_time, task.bpm or 120.0, task.duration
+                first_beat_time, next_bpm or 120.0, duration
             )
         elif mode == "auto":
-            if not task.wav_path or not os.path.exists(task.wav_path):
+            if not wav_path or not os.path.exists(wav_path):
                 raise ValueError("没有可重新分析的音频，请使用『重新分析』")
-            bpm, confidence, beat_times, _ = detect(task.wav_path)
-            task.bpm = bpm
-            task.confidence = confidence
+            bpm, confidence, beat_times, _ = detect(wav_path)
+            next_bpm, next_confidence = bpm, confidence
             beats = beat_times
         else:
             raise ValueError(f"未知的重算模式：{mode}")
 
-        task.beat_times = beats
-        task.segments = segmenter.aggregate(beats, task.duration)
-        task.beat_low_confidence = False
-        task.status = "done"
-        task.progress = 100
-        task.error = None
+        segments = segmenter.aggregate(beats, duration)
+        if not segments:
+            raise ValueError("重算没有生成可练习的小节，原拍点已保留")
         with self._lock:
-            self._save(task)
-        return task
+            if self._tasks.get(task_id) is not task or task.status != "done" or task.rhythm_revision != revision:
+                raise RhythmConflictError("拍点已在另一项操作中更新，请刷新课程后重试")
+            # Never undo back to an unusable grid (e.g. first successful repair).
+            checkpoint = RhythmCheckpoint(
+                bpm=task.bpm,
+                confidence=task.confidence,
+                beat_times=task.beat_times,
+                segments=task.segments,
+                beat_low_confidence=task.beat_low_confidence,
+            ) if any(segment.beats for segment in task.segments) else None
+            updated = replace(
+                task, bpm=next_bpm, confidence=next_confidence, beat_times=beats,
+                segments=segments, beat_low_confidence=False, progress=100, error=None,
+                rhythm_revision=str(uuid.uuid4()), rhythm_checkpoint=checkpoint,
+            )
+            self._save(updated)
+            self._tasks[task_id] = updated
+            return updated
+
+    def undo_recompute(self, task_id: str, expected_revision: str) -> Optional[AnalysisTask]:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is None:
+                return None
+            checkpoint = task.rhythm_checkpoint
+            if task.status != "done" or task.rhythm_revision != expected_revision or checkpoint is None:
+                raise RhythmConflictError("拍点已变化或没有可撤销的重算，请刷新课程确认")
+            updated = replace(
+                task, bpm=checkpoint.bpm, confidence=checkpoint.confidence,
+                beat_times=checkpoint.beat_times, segments=checkpoint.segments,
+                beat_low_confidence=checkpoint.beat_low_confidence,
+                rhythm_revision=str(uuid.uuid4()), rhythm_checkpoint=None,
+            )
+            self._save(updated)
+            self._tasks[task_id] = updated
+            return updated
 
     # ---- pipeline ----------------------------------------------------
     def _update(self, task: AnalysisTask, status: str, progress: int) -> None:
@@ -213,10 +301,17 @@ class TaskManager:
             task.segments = segments
             task.beat_low_confidence = confidence < LOW_CONFIDENCE_THRESHOLD
 
-            task.status = "done"
-            task.progress = 100
             with self._lock:
+                task.status = "done"
+                task.progress = 100
                 self._save(task)
+            # Separate state machine: core is already persisted/usable. Even
+            # a missing optional runtime or queue failure cannot fail the lesson.
+            try:
+                from .stem_job_manager import stem_job_manager
+                stem_job_manager.core_ready(task.task_id, task.video_path)
+            except Exception:
+                pass
         except Exception as exc:  # noqa: BLE001 - surface as task failure
             task.status = "failed"
             task.error = str(exc)

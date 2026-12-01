@@ -11,10 +11,14 @@ import type { Segment } from '../src/types/api'
 // ---- rAF control: capture the single callback so we can step frames manually.
 type RafCb = (t: number) => void
 let rafQueue: RafCb[] = []
+let pendingSeeked: Array<() => void> = []
+let inFrame = false
 const realRaf = globalThis.requestAnimationFrame
 const realCaf = globalThis.cancelAnimationFrame
 beforeEach(() => {
   rafQueue = []
+  pendingSeeked = []
+  inFrame = false
   globalThis.requestAnimationFrame = ((cb: RafCb) => {
     rafQueue.push(cb)
     return rafQueue.length
@@ -28,11 +32,16 @@ afterEach(() => {
 function flushRaf() {
   const cbs = rafQueue
   rafQueue = []
+  inFrame = true
   for (const cb of cbs) cb()
+  inFrame = false
 }
 function step() {
   act(() => {
     flushRaf()
+    const events = pendingSeeked
+    pendingSeeked = []
+    for (const dispatch of events) dispatch()
   })
 }
 
@@ -56,12 +65,20 @@ function makeVideo() {
   let current = 0
   const timeLog: number[] = []
   const video = document.createElement('video') as HTMLVideoElement & { __timeLog: number[] }
+  // This harness advances playback frames, so model a playing media element.
+  Object.defineProperty(video, 'paused', { configurable: true, get: () => false })
   Object.defineProperty(video, 'currentTime', {
     configurable: true,
     get: () => current,
     set: (v: number) => {
       current = v
       timeLog.push(v)
+      // Programmatic seeks made by the loop engine inside rAF settle with a
+      // seeked event in a real <video>. Keep ordinary playback assignments
+      // outside rAF silent so they are not mistaken for user scrubs.
+      if (inFrame) {
+        pendingSeeked.push(() => video.dispatchEvent(new Event('seeked')))
+      }
     },
   })
   video.__timeLog = timeLog

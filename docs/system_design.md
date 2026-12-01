@@ -10,6 +10,8 @@
 > BPM 与本地 librosa 结果明显不一致，因此只保留其产品交互要求，不再采用其
 > 零后端技术假设。大文件通过 4MB 分块、幂等上传与自动重试处理。
 
+> **2026-10-04 v1.3.7 实施补记**：完整 v1.4 设计继续冻结于 `docs/PRD/v1.4-final-phase-1-design.md`，本版本只开放已配置本机的基础 Audio Layer。`useStemMusic`／`MusicSeparation` 管理 Original、四轨开关、Focus、状态与独立偏好，不写 lessonStore。`stemAudioLayer` 以四个被动 media follower＋四 GainNode＋共享 bus 接入既有 `countVoiceAudio` 的现场／录制路由；老师 video 是唯一业务 transport，没有每帧音频 seek。`practiceActivity` 每实例独立身份，录制前 kernel ACK／持续 sticky protection，错误不放行捕获。原生 launcher 验证已有离线模型后才启用后台；Docker/Render 默认关闭。录制支路的每摄像头同步延迟不改变现场，全部关轨不回退原曲。Safari/iPhone、四轨波形 UI 与节拍融合尚未验收／开放；详见 `docs/releases/v1.3.7.md`。
+
 ---
 
 ## 第一部分：系统设计

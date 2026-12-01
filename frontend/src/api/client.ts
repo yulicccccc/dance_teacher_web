@@ -5,6 +5,7 @@ import type {
   RecomputeRequest,
   TaskStatus,
   UploadResponse,
+  WaveformPeaks,
 } from '../types/api'
 
 const BASE: string = (import.meta.env.VITE_API_BASE as string | undefined) ?? '/api/v1'
@@ -123,6 +124,14 @@ async function getResult(taskId: string): Promise<AnalysisResult> {
   return data
 }
 
+async function getWaveform(taskId: string, points = 512): Promise<WaveformPeaks> {
+  const { data } = await http.get<WaveformPeaks>(
+    `/analysis/${taskId}/waveform`,
+    { params: { points } },
+  )
+  return data
+}
+
 async function retry(taskId: string): Promise<UploadResponse> {
   const { data } = await http.post<UploadResponse>(`/analysis/${taskId}/retry`)
   return data
@@ -130,6 +139,13 @@ async function retry(taskId: string): Promise<UploadResponse> {
 
 async function recompute(taskId: string, req: RecomputeRequest): Promise<AnalysisResult> {
   const { data } = await http.post<AnalysisResult>(`/analysis/${taskId}/recompute`, req)
+  return data
+}
+
+async function undoRecompute(taskId: string, revision: string): Promise<AnalysisResult> {
+  const { data } = await http.post<AnalysisResult>(`/analysis/${taskId}/undo-recompute`, {
+    rhythm_revision: revision,
+  })
   return data
 }
 
@@ -175,8 +191,10 @@ export const apiClient = {
   upload,
   getStatus,
   getResult,
+  getWaveform,
   retry,
   recompute,
+  undoRecompute,
   health,
   warmup,
 }

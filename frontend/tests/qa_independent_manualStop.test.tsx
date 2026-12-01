@@ -28,6 +28,17 @@ import CompareMode from '../src/components/CompareMode'
 import { useLessonStore } from '../src/store/lessonStore'
 import type { Segment } from '../src/types/api'
 
+// This suite verifies manual-stop ownership, not browser audio capture. Supply
+// working music explicitly; missing audio must no longer start a silent file.
+vi.mock('../src/audio/countVoiceAudio', () => ({
+  prepareComparisonAudio: vi.fn(async () => ({
+    track: { kind: 'audio', readyState: 'live' },
+    cleanup: vi.fn(),
+    waitForAudio: vi.fn(async () => {}),
+  })),
+  playCountVoice: vi.fn(async () => {}),
+}))
+
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true
 
@@ -256,7 +267,7 @@ describe('QA 独立回归 — 录制持续到手动停止', () => {
     expect(findButton('开始录制', container)).toBeUndefined()
     expect(findButton('下载对比视频', container)).toBeUndefined()
     expect(
-      container.querySelector('a[download="对比-小节3-my_lesson.webm"]'),
+      container.querySelector('a[download]'),
     ).toBeNull()
   })
 
@@ -280,8 +291,11 @@ describe('QA 独立回归 — 录制持续到手动停止', () => {
     await flush()
 
     expect(recorders[0].state).toBe('inactive')
+    // This fixture supports every encoder: MP4 is now preferred. Still assert
+    // the concrete filename, rather than allowing an arbitrary download link.
+    expect(recorders[0].mimeType).toContain('video/mp4')
     expect(
-      container.querySelector('a[download="对比-小节3-my_lesson.webm"]'),
+      container.querySelector('a[download="对比-小节3-my_lesson.mp4"]'),
     ).not.toBeNull()
     expect(findButton('重新录制', container)).toBeTruthy()
   })

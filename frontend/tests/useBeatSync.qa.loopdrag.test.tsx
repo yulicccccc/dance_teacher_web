@@ -106,6 +106,8 @@ function Harness(props: Props) {
 function makeVideo() {
   let current = 0
   const video = document.createElement('video') as HTMLVideoElement
+  // This harness advances playback frames, so model a playing media element.
+  Object.defineProperty(video, 'paused', { configurable: true, get: () => false })
   Object.defineProperty(video, 'currentTime', {
     configurable: true,
     get: () => current,

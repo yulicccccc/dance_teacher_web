@@ -3,10 +3,19 @@
 
 set -Eeuo pipefail
 
+export PATH="/usr/local/bin:/opt/homebrew/bin:/Applications/Docker.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin:${PATH:-}"
 APP_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_PORT="${DANCE_TEACHER_PORT:-8000}"
 COMPOSE_FILE="$APP_DIR/compose.yaml"
 
-if ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1; then
+NATIVE_EXIT=0
+python3 "$APP_DIR/scripts/local/start_native.py" --root "$APP_DIR" --port "$APP_PORT" --stop || NATIVE_EXIT=$?
+if [ "$NATIVE_EXIT" -eq 0 ]; then
+  exit 0
+elif [ "$NATIVE_EXIT" -ne 1 ]; then
+  exit "$NATIVE_EXIT"
+fi
+if ! python3 "$APP_DIR/scripts/local/start_native.py" --docker-ready; then
   echo "Docker Desktop 当前没有运行，本地版已经是停止状态。"
   exit 0
 fi

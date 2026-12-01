@@ -31,6 +31,18 @@ class AnalysisResult(BaseModel):
     createdAt: str  # ISO-8601
     segments: List[Segment] = Field(default_factory=list)
     beatLowConfidence: bool = False
+    rhythm_revision: Optional[str] = None
+    can_undo_rhythm: bool = False
+
+
+class WaveformPeaks(BaseModel):
+    """Compact, cached overview waveform for the existing lesson timeline."""
+
+    version: int
+    peakCount: int
+    sampleRate: int
+    duration: float
+    peaks: List[float] = Field(default_factory=list)
 
 
 class TaskStatus(BaseModel):
@@ -76,6 +88,12 @@ class RecomputeRequest(BaseModel):
     mode: Literal['auto', 'fixed120', 'fixedBpm', 'manual_first_beat']
     firstBeatTime: Optional[float] = None  # required when mode == manual_first_beat
     bpm: Optional[float] = None  # required when mode == fixedBpm
+    # Explicit null means the old, unedited grid; omission allows old clients.
+    rhythm_revision: Optional[str] = None
+
+
+class UndoRecomputeRequest(BaseModel):
+    rhythm_revision: str = Field(min_length=1)
 
 
 class ErrorResponse(BaseModel):

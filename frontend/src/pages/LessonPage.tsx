@@ -14,9 +14,9 @@ import {
 } from '@mui/material'
 import apiClient, { extractApiError } from '../api/client'
 import { useVideoControls } from '../hooks/useVideoControls'
-import { locateBeat, useBeatSync } from '../hooks/useBeatSync'
+import { locateBeat, useBeatSync, type BeatStepBehavior } from '../hooks/useBeatSync'
 import { usePlayPauseSync } from '../hooks/usePlayPauseSync'
-import { useLocalProgress, type LessonProgress } from '../hooks/useLocalProgress'
+import { useLocalProgress, type LessonProgress, type RhythmUndo } from '../hooks/useLocalProgress'
 import { isFocusedLoopMode, useLessonStore } from '../store/lessonStore'
 import VideoPlayer from '../components/VideoPlayer'
 import SegmentList from '../components/SegmentList'
@@ -24,8 +24,9 @@ import ControlBar from '../components/ControlBar'
 import CompareMode from '../components/CompareMode'
 import ProgressHeader from '../components/ProgressHeader'
 import BeatInfoCard from '../components/BeatInfoCard'
-import { estimateBeatDuration, resegmentSegments, findBeatAt } from '../utils/segmentMath'
+import { estimateBeatDuration, resegmentSegments, findBeatAt, resolveABPoint } from '../utils/segmentMath'
 import { resolveCompareSegment } from '../utils/compare'
+import { formatPlayerTime, parsePlayerTime } from '../utils/playerTime'
 import {
   playCountVoice,
   playMetronomeBeat,
@@ -40,7 +41,34 @@ import {
   shouldPlayMetronomeBoundary,
 } from '../audio/metronomeTiming'
 import { buildDemoResult, DEMO_VIDEO_URL } from '../demo/sampleLesson'
-import type { AnalysisResult, RecomputeMode } from '../types/api'
+import PerformanceDiagnosticsPanel from '../perf/PerformanceDiagnosticsPanel'
+import MusicSeparation from '../components/MusicSeparation'
+import { useStemMusic } from '../stems/useStemMusic'
+import { stage0aDiagnostics } from '../perf/performanceDiagnostics'
+import type { AnalysisResult, RecomputeMode, Segment } from '../types/api'
+
+// A portal outside the active fullscreen subtree is hidden by the browser.
+const playerDialogContainer = () => document.fullscreenElement ??
+  (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ?? document.body
+const stopDialogPropagation = (event: { stopPropagation: () => void }) => event.stopPropagation()
+const playerDialogPaperProps = {
+  onClick: stopDialogPropagation,
+  onDoubleClick: stopDialogPropagation,
+}
+
+function remapGridIds(previous: Segment[], next: Segment[], ids: number[]) {
+  const mapped: number[] = []
+  const dropped: number[] = []
+  for (const id of ids) {
+    const old = previous.find((segment) => segment.index === id)
+    const same = old && next.find((segment) =>
+      Math.abs(segment.startTime - old.startTime) < 0.001 &&
+      Math.abs(segment.endTime - old.endTime) < 0.001)
+    if (same) mapped.push(same.index)
+    else dropped.push(id)
+  }
+  return { mapped, dropped }
+}
 
 const SHORTCUT_GROUPS = [
   {
@@ -50,6 +78,7 @@ const SHORTCUT_GROUPS = [
       [', / . / ← / →', '前一拍 / 后一拍，保持原播放状态'],
       ['Shift+← / Shift+→', '上一小节 / 下一小节'],
       ['[ / ]', '上一小节 / 下一小节'],
+      ['⌘J', '跳到指定时间，保持原播放状态'],
     ],
   },
   {
@@ -74,7 +103,10 @@ const SHORTCUT_GROUPS = [
       ['M / Shift+M', '视频镜面 / 拍点镜面'],
       ['C / Shift+C', '开启或关闭口令 / 节拍器'],
       ['D', '标记或取消当前小节“已学会”'],
-      ['F', '进入或退出全屏'],
+      ['F / ⌘Enter / Ctrl+⌘F', '进入或退出全屏'],
+      ['Esc', '退出全屏，不退出课程'],
+      ['双击画面', '进入或退出全屏'],
+      ['Shift+双击左侧 / 右侧', '上一拍 / 下一拍并定格'],
       ['?', '打开这张快捷键表'],
     ],
   },
@@ -94,20 +126,34 @@ export default function LessonPage() {
   )
 
   const { videoRef, play, togglePlay, seek, setRate } = useVideoControls()
-  const { ready, getCourse, saveCourse, updateProgress, markLearned } = useLocalProgress()
+  const { ready, getCourse, saveCourse, updateProgress, markLearned, saveFailed } = useLocalProgress()
 
   const [result, setResult] = useState<AnalysisResult | null>(null)
+  const lessonKey = JSON.stringify([taskId, videoId])
+  const activeLesson = useRef({ key: lessonKey, rhythmBusy: false })
+  if (activeLesson.current.key !== lessonKey) activeLesson.current = { key: lessonKey, rhythmBusy: false }
+  useEffect(() => () => {
+    // An unmounted instance must not publish a late grid into another lesson's store.
+    activeLesson.current = { key: activeLesson.current.key, rhythmBusy: false }
+  }, [])
+  const [loadedLessonKey, setLoadedLessonKey] = useState<string | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [recomputing, setRecomputing] = useState(false)
+  const [rhythmUndo, setRhythmUndo] = useState<RhythmUndo>()
   const [lowConfOpen, setLowConfOpen] = useState(false)
   const [shortcutHelpOpen, setShortcutHelpOpen] = useState(false)
+  const [jumpDialogOpen, setJumpDialogOpen] = useState(false)
+  const [jumpTime, setJumpTime] = useState('0:00.000')
+  const [jumpTimeError, setJumpTimeError] = useState(false)
   const [firstBeat, setFirstBeat] = useState('0')
   const [snack, setSnack] = useState<string | null>(null)
   const [playing, setPlaying] = useState(false)
   const [compareOpen, setCompareOpen] = useState(false)
+  const compareDisplayRef = useRef<HTMLDivElement | null>(null)
   const [currentTime, setCurrentTime] = useState(0)
   const [duration, setDuration] = useState(0)
+  const [waveformPeaks, setWaveformPeaks] = useState<number[] | null>(null)
 
   const currentSegment = useLessonStore((s) => s.currentSegment)
   const playbackRate = useLessonStore((s) => s.playbackRate)
@@ -138,15 +184,16 @@ export default function LessonPage() {
   const setLoopMode = useLessonStore((s) => s.setLoopMode)
   const setVoiceEnabled = useLessonStore((s) => s.setVoiceEnabled)
   const setMetronomeEnabled = useLessonStore((s) => s.setMetronomeEnabled)
-  const setBeatOffset = useLessonStore((s) => s.setBeatOffset)
   const toggleLoopSegmentId = useLessonStore((s) => s.toggleLoopSegmentId)
   const setLoopSegmentIds = useLessonStore((s) => s.setLoopSegmentIds)
   const addPracticeSeconds = useLessonStore((s) => s.addPracticeSeconds)
   const setLearnedSegments = useLessonStore((s) => s.setLearnedSegments)
   const forceLoopTargetRef = useRef<number | null>(null)
   const wasFocusedLoopActiveRef = useRef(false)
+  const didInit = useRef(false)
 
   const segments = result?.segments ?? []
+  const stemMusic = useStemMusic(taskId, Boolean(result) && !demoResult, videoRef, playing)
 
   // Re-cut the phrase grid so segment boundaries follow the manual beat
   // offset (Bug: "拍点偏移后小节分段不跟随平移"). Every consumer below reads
@@ -169,6 +216,55 @@ export default function LessonPage() {
     () => buildMetronomeMidpoints(offsetSegments, beatDuration, result?.duration),
     [offsetSegments, beatDuration, result?.duration],
   )
+
+  // Stage 0A is a read-only observer enabled only by `?perf=1`. Keep its
+  // reproducibility snapshot current without feeding any diagnostic state back
+  // into the lesson or its transport.
+  useEffect(() => {
+    if (!stage0aDiagnostics.enabled || !result) return
+    stage0aDiagnostics.updateContext({
+      testVideo: {
+        taskId: taskId ?? '',
+        videoIdentity: taskId === 'demo' ? 'demo-fixture' : `task:${taskId ?? ''}`,
+        durationSeconds: result.duration,
+        sourceUrl: demoResult
+          ? DEMO_VIDEO_URL
+          : `${apiClient.BASE}/video/${taskId ?? ''}`,
+      },
+      practice: {
+        playbackRate,
+        playing,
+        comparisonOpen: compareOpen,
+        voiceEnabled,
+        metronomeEnabled,
+        metronomeRate,
+        loopEnabled,
+        loopMode,
+        currentSegment,
+      },
+      effectiveBeatTimesSeconds: offsetSegments.flatMap((segment) => segment.beats),
+    })
+    if (!compareOpen) stage0aDiagnostics.setComparisonPhase('closed')
+  }, [
+    compareOpen,
+    currentSegment,
+    demoResult,
+    loopEnabled,
+    loopMode,
+    metronomeEnabled,
+    metronomeRate,
+    offsetSegments,
+    playbackRate,
+    playing,
+    result,
+    taskId,
+    voiceEnabled,
+  ])
+
+  useEffect(() => {
+    if (!stage0aDiagnostics.enabled || !result) return
+    return stage0aDiagnostics.attachTeacherVideo(videoRef.current)
+  }, [result, videoRef])
   const abLoopForEngine =
     loopEnabled && loopMode === 'ab' && abLoop && abLoop.aTime < abLoop.bTime
       ? { ...abLoop, enabled: true }
@@ -217,15 +313,24 @@ export default function LessonPage() {
 
   // Fetch result + hydrate progress from local storage.
   useEffect(() => {
-    if (!taskId) return
+    if (!taskId || !ready) return
     let cancelled = false
+    setLoading(true)
+    setError(null)
+    setRecomputing(false)
+    setRhythmUndo(undefined)
+    setResult(null)
+    setLoadedLessonKey(null)
+    didInit.current = false
+    forceLoopTargetRef.current = null
     void (async () => {
       try {
-        const res = demoResult ?? (await apiClient.getResult(taskId))
+        const course = getCourse(videoId)
+        const res = demoResult
+          ? course?.result?.taskId === demoResult.taskId ? course.result : demoResult
+          : await apiClient.getResult(taskId)
         if (cancelled) return
-        setResult(res)
         if (ready) {
-          const course = getCourse(videoId)
           if (course) {
             const p: LessonProgress = course.progress
             useLessonStore.setState({
@@ -249,10 +354,10 @@ export default function LessonPage() {
               learnedSegments: p.learnedSegments,
               abLoop: p.abLoop ?? null,
             })
+            if (!course.result) await saveCourse(videoId, { ...course, result: res })
           } else {
             // A new course must not inherit the previous course's loop,
             // learned or practice-time state from the global Zustand store.
-            useLessonStore.getState().reset()
             await saveCourse(videoId, {
               videoName: res.videoName,
               taskId: res.taskId,
@@ -279,8 +384,18 @@ export default function LessonPage() {
                 updatedAt: new Date().toISOString(),
               },
             })
+            if (cancelled) return
+            useLessonStore.getState().reset()
           }
         }
+        if (cancelled) return
+        // Publish only after hydration/storage. The result and loading flag
+        // must mount the video together so media-dependent effects can attach.
+        setResult(res)
+        if (course?.rhythmUndo?.revision === (res.rhythm_revision ?? null)) {
+          setRhythmUndo(course.rhythmUndo)
+        }
+        setLoadedLessonKey(lessonKey)
         if (res.beatLowConfidence) setLowConfOpen(true)
       } catch (e) {
         if (!cancelled) setError(extractApiError(e).message)
@@ -291,7 +406,7 @@ export default function LessonPage() {
     return () => {
       cancelled = true
     }
-  }, [taskId, videoId, ready, getCourse, saveCourse, demoResult])
+  }, [taskId, videoId, lessonKey, ready, getCourse, saveCourse, demoResult])
 
   // Track real play/pause state for the control-bar icon. `usePlayPauseSync`
   // re-attaches its `play`/`pause` listeners when `segments` flips from `[]`
@@ -299,6 +414,26 @@ export default function LessonPage() {
   // the icon starts tracking the moment the element exists. See the hook for
   // the detailed Bug-C explanation.
   usePlayPauseSync(videoRef, segments, setPlaying)
+
+  // The overview waveform is a small cached peaks file generated from the
+  // analysis WAV. Failure is deliberately non-blocking: playback and AB keep
+  // working with the neutral placeholder while old/demo lessons remain usable.
+  useEffect(() => {
+    let cancelled = false
+    setWaveformPeaks(null)
+    if (!result || !taskId || demoResult) return () => { cancelled = true }
+    void apiClient.getWaveform(taskId).then(
+      (waveform) => {
+        if (!cancelled) setWaveformPeaks(waveform.peaks)
+      },
+      () => {
+        if (!cancelled) setWaveformPeaks(null)
+      },
+    )
+    return () => {
+      cancelled = true
+    }
+  }, [demoResult, result, taskId])
 
   // Count active lesson time in small durable batches. A short final partial
   // batch may be lost on a hard tab kill, but normal pause/navigation persists.
@@ -332,10 +467,9 @@ export default function LessonPage() {
   // Apply playback rate to the element whenever it changes.
   useEffect(() => {
     setRate(playbackRate)
-  }, [playbackRate, setRate])
+  }, [playbackRate, setRate, result])
 
   // Resume at the saved segment once on load (waits for metadata to seek).
-  const didInit = useRef(false)
   useEffect(() => {
     if (!result || !ready || didInit.current) return
     const v = videoRef.current
@@ -343,17 +477,28 @@ export default function LessonPage() {
     const seg =
       offsetSegments.find((s) => s.index === currentSegment) ?? offsetSegments[0]
     if (!seg) return
+    let cancelled = false
     const doSeek = () => {
+      if (cancelled || didInit.current || videoRef.current !== v) return
+      // Saved phrase navigation is authoritative just like a list click. A
+      // decoded frame may land a microsecond before this exact beat boundary.
+      if (isFocusedLoopMode(loopMode) || loopMode === 'multi') {
+        forceLoopTargetRef.current = seg.index
+      }
       seek(seg.startTime)
       didInit.current = true
     }
     if (v.readyState >= 1) doSeek()
     else v.addEventListener('loadedmetadata', doSeek, { once: true })
-  }, [result, ready, currentSegment, offsetSegments, seek, videoRef])
+    return () => {
+      cancelled = true
+      v.removeEventListener('loadedmetadata', doSeek)
+    }
+  }, [result, ready, currentSegment, loopMode, offsetSegments, seek, videoRef])
 
   // Persist progress on any relevant change (breakpoint resume, P0-9).
   useEffect(() => {
-    if (!ready || !videoId || !result) return
+    if (!ready || !videoId || !result || loading || loadedLessonKey !== lessonKey) return
     void updateProgress(videoId, {
       currentSegment,
       playbackRate,
@@ -376,6 +521,9 @@ export default function LessonPage() {
     })
   }, [
     ready,
+    loading,
+    loadedLessonKey,
+    lessonKey,
     videoId,
     result,
     currentSegment,
@@ -438,12 +586,30 @@ export default function LessonPage() {
     }
     const tick = () => {
       const nextTime = video.currentTime
+      const crossed = crossedMetronomeMidpoint(
+        metronomeMidpoints,
+        previousTime,
+        nextTime,
+      )
       if (
         !video.paused &&
         !video.seeking &&
-        crossedMetronomeMidpoint(metronomeMidpoints, previousTime, nextTime)
+        crossed
       ) {
-        void playMetronomeBeat(1, metronomeSound, metronomeVolume, false)
+        // Preserve the pre-diagnostics playback predicate exactly. Resolve the
+        // crossed target only for the opt-in Stage 0A timestamp observer.
+        const diagnosticTarget = stage0aDiagnostics.enabled
+          ? metronomeMidpoints.find(
+              (midpoint) => previousTime < midpoint && midpoint <= nextTime,
+            )
+          : undefined
+        void playMetronomeBeat(
+          1,
+          metronomeSound,
+          metronomeVolume,
+          false,
+          diagnosticTarget,
+        )
       }
       previousTime = nextTime
       frame = requestAnimationFrame(tick)
@@ -491,38 +657,62 @@ export default function LessonPage() {
     play()
   }
 
-  const handleConfirmBeatOffset = (nextOffset: number) => {
-    const nextSegments = resegmentSegments(segments, nextOffset, result?.duration)
-    const videoTime = videoRef.current?.currentTime ?? 0
-    const location = locateBeat(nextSegments, videoTime, videoTime)
-    const nextSegment = location.activeSegment || 1
-    const resetMulti = loopSegmentIds.length > 0
-    const resetLearned = learnedSegments.length > 0
-
-    // The physical A/B times remain valid because the underlying beat
-    // timestamps did not move; refresh their display ordinals on the new
-    // phrase grid. Numeric multi/learned ids, however, describe the old grid
-    // and must not silently point at different movement after re-segmentation.
-    if (abLoop) {
-      const a = findBeatAt(nextSegments, abLoop.aTime)
-      const b = findBeatAt(nextSegments, abLoop.bTime)
-      setABLoop({
-        ...abLoop,
-        aBeat: a?.globalBeat ?? abLoop.aBeat,
-        bBeat: b?.globalBeat ?? abLoop.bBeat,
+  const publishRhythmGrid = (
+    nextResult: AnalysisResult, nextOffset: number, grid: Segment[],
+    nextLearned: number[], nextLoopIds: number[], checkpoint?: RhythmUndo,
+  ) => {
+    const practice = useLessonStore.getState()
+    const time = videoRef.current?.currentTime ?? currentTime
+    const currentSegment = locateBeat(grid, time, time).activeSegment || 1
+    const ab = practice.abLoop
+    // Preserve physical A/B times (including clip edges) and refresh display-only ordinals.
+    const abLoop = ab && {
+      ...ab,
+      aBeat: ab.aBeat === 0 ? 0 : findBeatAt(grid, ab.aTime)?.globalBeat ?? ab.aBeat,
+      bBeat: ab.bBeat === 0 ? 0 : findBeatAt(grid, ab.bTime)?.globalBeat ?? ab.bBeat,
+    }
+    const changes = {
+      currentSegment,
+      beatOffset: nextOffset,
+      learnedSegments: [...new Set(nextLearned)].sort((a, b) => a - b),
+      loopSegmentIds: [...new Set(nextLoopIds)].sort((a, b) => a - b),
+      loopEnabled: practice.loopEnabled && (practice.loopMode !== 'multi' || nextLoopIds.length > 0),
+      abLoop,
+    }
+    if (practice.loopEnabled && isFocusedLoopMode(practice.loopMode) && practice.loopMode !== 'current') {
+      forceLoopTargetRef.current = currentSegment
+    }
+    useLessonStore.setState({
+      ...changes,
+      draftBeatOffset: nextOffset === practice.beatOffset ? practice.draftBeatOffset : nextOffset,
+    })
+    setResult(nextResult)
+    setRhythmUndo(checkpoint)
+    const course = getCourse(videoId)
+    if (course) {
+      return saveCourse(videoId, {
+        ...course, result: nextResult, rhythmUndo: checkpoint,
+        progress: { ...course.progress, ...changes },
       })
     }
-    if (resetMulti) setLoopSegmentIds([])
-    if (resetLearned) setLearnedSegments([])
-    if (loopEnabled && isFocusedLoopMode(loopMode) && loopMode !== 'current') {
-      forceLoopTargetRef.current = nextSegment
-    }
-    setBeatOffset(nextOffset)
-    setSegment(nextSegment)
+  }
+
+  const handleConfirmBeatOffset = (nextOffset: number) => {
+    const practice = useLessonStore.getState()
+    if (!result || activeLesson.current.rhythmBusy || nextOffset === practice.beatOffset) return
+    const grid = resegmentSegments(segments, nextOffset, result.duration)
+    if (grid.length === 0) { setSnack('调拍没有生成可练习的小节，已保留原拍点'); return }
+    void publishRhythmGrid(result, nextOffset, grid, [], [], {
+      kind: 'offset',
+      revision: result.rhythm_revision ?? null,
+      beatOffset: practice.beatOffset,
+      droppedLearned: practice.learnedSegments,
+      droppedLoopIds: practice.loopSegmentIds,
+    })
 
     const resetNotes = [
-      resetMulti ? '多节选择' : '',
-      resetLearned ? '旧已学标记' : '',
+      practice.loopSegmentIds.length ? '多节选择' : '',
+      practice.learnedSegments.length ? '旧已学标记' : '',
     ].filter(Boolean)
     setSnack(
       resetNotes.length > 0
@@ -547,8 +737,26 @@ export default function LessonPage() {
     seek(time)
   }
 
-  const handleStepBeat = (dir: 1 | -1) => {
-    stepBeat(dir)
+  const handleOpenJumpToTime = () => {
+    setJumpTime(formatPlayerTime(videoRef.current?.currentTime ?? currentTime))
+    setJumpTimeError(false)
+    setJumpDialogOpen(true)
+  }
+
+  const handleJumpToTime = () => {
+    const time = parsePlayerTime(jumpTime)
+    if (time === null) {
+      setJumpTimeError(true)
+      return
+    }
+    const mediaDuration = [videoRef.current?.duration, duration, result?.duration]
+      .find((value): value is number => typeof value === 'number' && Number.isFinite(value) && value > 0)
+    handleSeekTime(mediaDuration === undefined ? time : Math.min(time, mediaDuration))
+    setJumpDialogOpen(false)
+  }
+
+  const handleStepBeat = (dir: 1 | -1, behavior?: BeatStepBehavior) => {
+    stepBeat(dir, behavior)
     const v = videoRef.current
     if (v) lockFocusedLoopToTime(v.currentTime)
   }
@@ -579,16 +787,15 @@ export default function LessonPage() {
   }
 
   // ---- Custom A→B loop (beat-anchored) ---------------------------------
-  // Anchor each point on the most recent beat at or before the current play
-  // position (so the loop seam lines up with the music). A and B are stored as
-  // beat times; enabling the loop is mutually exclusive with single-segment
-  // looping (enforced in the store).
-  const handleSetAB = (which: 'a' | 'b'): boolean => {
-    const v = videoRef.current
-    if (!v) return false
-    const hit = findBeatAt(offsetSegments, v.currentTime)
+  // Keep musical anchors inside the clip, but allow the real media endpoints.
+  const handleSetABAt = (which: 'a' | 'b', time: number, moving = false): boolean => {
+    const hit = resolveABPoint(offsetSegments, time, duration, which)
     if (!hit) return false
     const prev = useLessonStore.getState().abLoop
+    if (moving && (
+      !prev || prev.aTime >= prev.bTime ||
+      (which === 'a' ? hit.beatTime >= prev.bTime : hit.beatTime <= prev.aTime)
+    )) return false
     if (which === 'a') {
       setABLoop({
         enabled: false,
@@ -608,6 +815,12 @@ export default function LessonPage() {
     }
     return true
   }
+  const handleSetAB = (which: 'a' | 'b'): boolean => {
+    const v = videoRef.current
+    return v ? handleSetABAt(which, v.currentTime) : false
+  }
+  const handleMoveABPoint = (which: 'a' | 'b', time: number) =>
+    handleSetABAt(which, time, true)
   const handleClearAB = () => setABLoop(null)
 
   const handleShortcutSetAB = (which: 'a' | 'b') => {
@@ -624,46 +837,95 @@ export default function LessonPage() {
     void markLearned(videoId, currentSegment, !learned)
   }
 
-  const handleRecompute = async (mode: RecomputeMode) => {
-    if (!taskId) return
-    try {
-      const req: { mode: RecomputeMode; firstBeatTime?: number } = { mode }
-      if (mode === 'manual_first_beat') req.firstBeatTime = parseFloat(firstBeat)
-      const res = demoResult
-        ? buildDemoResult(
-            mode === 'fixed120' ? 120 : result?.bpm ?? 100,
-            mode === 'manual_first_beat' ? req.firstBeatTime ?? 0 : 0,
-          )
-        : await apiClient.recompute(taskId, req)
-      setResult(res)
-      setLowConfOpen(false)
-      setSnack('已重新生成分段')
-    } catch (e) {
-      setError(extractApiError(e).message)
+  const handleRecompute = async (mode: RecomputeMode, bpm?: number) => {
+    const requestedLesson = activeLesson.current
+    if (!taskId || !result || requestedLesson.rhythmBusy) return
+    const firstBeatTime = mode === 'manual_first_beat' ? Number(firstBeat) : undefined
+    if (firstBeatTime !== undefined && (!firstBeat.trim() || !Number.isFinite(firstBeatTime) ||
+      firstBeatTime < 0 || firstBeatTime >= (result?.duration ?? 0))) {
+      setSnack('第一拍必须在视频开头到结尾之间（不含结尾）')
+      return
     }
-  }
-
-  // Manual BPM override (the new "用此 BPM 重算" path). The user types a corrected
-  // tempo in the BeatInfoCard; we re-derive the segments at exactly that BPM via
-  // the backend's `fixedBpm` mode. `result.bpm` / `result.confidence` are shown
-  // by the card from the regular analysis result, independent of beatLowConfidence.
-  const handleApplyBpm = async (bpm: number) => {
-    if (!taskId) return
+    requestedLesson.rhythmBusy = true
     setRecomputing(true)
     try {
+      const req = { mode, ...(bpm !== undefined ? { bpm } : {}),
+        ...(firstBeatTime !== undefined ? { firstBeatTime } : {}),
+        rhythm_revision: result.rhythm_revision ?? null }
       const res = demoResult
-        ? buildDemoResult(bpm)
-        : await apiClient.recompute(taskId, { mode: 'fixedBpm', bpm })
-      setResult(res)
-      setSnack(`已用 BPM ${bpm} 重新生成分段`)
+        ? buildDemoResult(bpm ?? (mode === 'fixed120' ? 120 : result?.bpm ?? 100), firstBeatTime)
+        : await apiClient.recompute(taskId, req)
+      if (activeLesson.current !== requestedLesson) return
+      // Practice controls can change while the backend request is pending.
+      const practice = useLessonStore.getState()
+      const grid = resegmentSegments(res.segments, practice.beatOffset, res.duration)
+      if (grid.length === 0) throw new Error('重算没有生成可练习的小节')
+      const oldGrid = resegmentSegments(segments, practice.beatOffset, result.duration)
+      const learned = remapGridIds(oldGrid, grid, practice.learnedSegments)
+      const selected = remapGridIds(oldGrid, grid, practice.loopSegmentIds)
+      setLowConfOpen(false)
+      await publishRhythmGrid(res, practice.beatOffset, grid, learned.mapped, selected.mapped, {
+        kind: demoResult ? 'demo' : 'server',
+        revision: res.rhythm_revision ?? null,
+        beatOffset: practice.beatOffset,
+        droppedLearned: learned.dropped,
+        droppedLoopIds: selected.dropped,
+        ...(demoResult ? { previousDemoResult: result } : {}),
+      })
+      if (activeLesson.current !== requestedLesson) return
+      const message = bpm === undefined ? '已重新生成分段' : `已用 BPM ${bpm} 重新生成分段`
+      setSnack(learned.dropped.length || selected.dropped.length
+        ? `${message}；未沿用边界已变化的已学或多节选择` : message)
     } catch (e) {
-      setError(extractApiError(e).message)
+      if (activeLesson.current === requestedLesson) {
+        setSnack(`重算失败，原拍点仍可练习：${extractApiError(e).message}`)
+      }
     } finally {
-      setRecomputing(false)
+      requestedLesson.rhythmBusy = false
+      if (activeLesson.current === requestedLesson) setRecomputing(false)
+    }
+  }
+  const handleApplyBpm = (bpm: number) => handleRecompute('fixedBpm', bpm)
+
+  const canUndoRhythm = rhythmUndo?.kind !== 'consumed' && Boolean(
+    rhythmUndo?.kind === 'offset' || rhythmUndo?.kind === 'demo' ||
+    (result?.rhythm_revision && result.can_undo_rhythm),
+  )
+  const handleUndoRhythm = async () => {
+    const requestedLesson = activeLesson.current
+    if (!taskId || !result || requestedLesson.rhythmBusy || !canUndoRhythm) return
+    requestedLesson.rhythmBusy = true
+    setRecomputing(true)
+    try {
+      const checkpoint = rhythmUndo
+      let prior = result
+      if (checkpoint?.kind === 'demo') prior = checkpoint.previousDemoResult ?? result
+      else if (checkpoint?.kind !== 'offset' && result.rhythm_revision) {
+        prior = await apiClient.undoRecompute(taskId, result.rhythm_revision)
+      }
+      if (activeLesson.current !== requestedLesson) return
+      const practice = useLessonStore.getState()
+      const nextOffset = checkpoint?.beatOffset ?? practice.beatOffset
+      const grid = resegmentSegments(prior.segments, nextOffset, prior.duration)
+      if (grid.length === 0) throw new Error('撤销没有恢复可练习的小节')
+      const oldGrid = resegmentSegments(segments, practice.beatOffset, result.duration)
+      const learned = remapGridIds(oldGrid, grid, practice.learnedSegments).mapped
+      const selected = remapGridIds(oldGrid, grid, practice.loopSegmentIds).mapped
+      await publishRhythmGrid(prior, nextOffset, grid,
+        [...learned, ...(checkpoint?.droppedLearned ?? [])],
+        [...selected, ...(checkpoint?.droppedLoopIds ?? [])],
+        // Consuming an offset undo must not revive a superseded server undo after reload.
+        { kind: 'consumed', revision: prior.rhythm_revision ?? null })
+      if (activeLesson.current === requestedLesson) setSnack('已撤销上次调拍')
+    } catch (e) {
+      if (activeLesson.current === requestedLesson) setSnack(`撤销失败：${extractApiError(e).message}`)
+    } finally {
+      requestedLesson.rhythmBusy = false
+      if (activeLesson.current === requestedLesson) setRecomputing(false)
     }
   }
 
-  if (loading) {
+  if (loading || (!error && loadedLessonKey !== lessonKey)) {
     return (
       <Container sx={{ py: 10, textAlign: 'center' }}>
         <Typography>加载教学中…</Typography>
@@ -694,6 +956,11 @@ export default function LessonPage() {
         onBack={() => navigate('/progress')}
       />
       <Container maxWidth="xl">
+        {saveFailed && (
+          <Typography role="alert" color="error" sx={{ my: 1 }}>
+            当前进度未能保存到浏览器；请先不要关闭页面。
+          </Typography>
+        )}
         {/* Persistent beat-info card: detected BPM + confidence, with a manual
             BPM override that re-derives the 8-beat segments at the typed tempo. */}
         <BeatInfoCard
@@ -735,13 +1002,30 @@ export default function LessonPage() {
               倍速、`useBeatSync` / `usePlayPauseSync` 挂在元素上的监听器全部
               原样保留，底部 ControlBar 的每一个按钮都继续驱动同一个老师视频。
               CompareMode 只是把这个元素画进 canvas 左半边而已。
+              不用 display:none：Safari 可能节流隐藏视频的解码/帧更新。
+              保留一个 1px 媒体 sink，避免对照画面和逐拍 seek 被隐藏策略干扰。
             */}
-            <Box sx={{ display: compareOpen ? 'none' : 'block' }}>
+            <Box
+              aria-hidden={compareOpen}
+              {...(compareOpen ? { inert: '' } : {})}
+              sx={compareOpen ? {
+                position: 'fixed',
+                top: 0,
+                left: 0,
+                width: '1px',
+                height: '1px',
+                overflow: 'hidden',
+                opacity: 0.001,
+                pointerEvents: 'none',
+              } : { display: 'block' }}
+            >
               <VideoPlayer
                 src={videoSrc}
                 mirror={mirror}
                 beatMirror={beatMirror}
                 videoRef={videoRef}
+                fullscreenTargetRef={compareOpen ? compareDisplayRef : undefined}
+                shortcutsEnabled={!shortcutHelpOpen && !lowConfOpen && !jumpDialogOpen}
                 beatIndex={beatIndex}
                 pulse={pulse}
                 onTogglePlay={togglePlay}
@@ -763,21 +1047,30 @@ export default function LessonPage() {
                 onToggleMetronome={handleToggleMetronome}
                 onToggleLearned={handleMarkLearned}
                 onShowShortcuts={() => setShortcutHelpOpen(true)}
+                onJumpToTime={handleOpenJumpToTime}
                 // The overlay dots are 0-based; `Segment.index` (and therefore
                 // `goToSegment`) is 1-based, so convert here. `total` makes the
                 // dot count equal the number of selectable sections.
                 total={offsetSegments.length}
+                currentSegment={currentSegment}
                 onDotClick={(i) => goToSegment(i + 1)}
               />
             </Box>
             {compareOpen && (
               <CompareMode
                 open={compareOpen}
+                displayRef={compareDisplayRef}
                 onClose={() => setCompareOpen(false)}
                 teacherVideoRef={videoRef}
                 src={videoSrc}
                 segment={resolveCompareSegment(offsetSegments, currentSegment)}
                 segmentIndex={currentSegment}
+                onBeforeTeacherSeek={(target) => {
+                  // Recording seeks are explicit navigation, just like a list
+                  // click. Keep the selected phrase authoritative when the
+                  // browser decodes a frame just before its exact boundary.
+                  forceLoopTargetRef.current = target.index
+                }}
                 mirror={mirror}
                 beatIndex={beatIndex}
                 pulse={pulse}
@@ -785,6 +1078,9 @@ export default function LessonPage() {
                 voiceEnabled={voiceEnabled}
                 voiceVolume={voiceVolume}
                 videoName={result.videoName}
+                protectStemJobs={stemMusic.job.enabled}
+                onRecordingStateChange={stemMusic.setRecordingBusy}
+                practiceAudioError={stemMusic.audioError}
               />
             )}
             <ControlBar
@@ -794,26 +1090,32 @@ export default function LessonPage() {
               currentSegment={currentSegment}
               currentTime={currentTime}
               duration={duration}
+              waveformPeaks={waveformPeaks}
               onSeekTime={handleSeekTime}
               onTogglePlay={togglePlay}
               onPrev={handlePrev}
               onNext={handleNext}
+              onStepBeat={(dir) => handleStepBeat(dir, 'preserve')}
               onMarkLearned={handleMarkLearned}
               learned={learnedSegments.includes(currentSegment)}
               segments={offsetSegments}
               onSetA={() => handleSetAB('a')}
               onSetB={() => handleSetAB('b')}
+              onMoveABPoint={handleMoveABPoint}
               onClearAB={handleClearAB}
               onCompare={() => setCompareOpen((o) => !o)}
               comparing={compareOpen}
               onConfirmBeatOffset={handleConfirmBeatOffset}
+              onUndoRhythm={canUndoRhythm ? () => { void handleUndoRhythm() } : undefined}
+              rhythmBusy={recomputing}
               onShowShortcuts={() => setShortcutHelpOpen(true)}
             />
+            {!demoResult && <MusicSeparation music={stemMusic} />}
           </Box>
         </Box>
       </Container>
 
-      <Dialog open={lowConfOpen} onClose={() => setLowConfOpen(false)}>
+      <Dialog open={lowConfOpen} onClose={() => setLowConfOpen(false)} container={playerDialogContainer} PaperProps={playerDialogPaperProps}>
         <DialogTitle>节拍置信度较低</DialogTitle>
         <DialogContent>
           <Typography variant="body2" sx={{ mb: 2 }}>
@@ -833,9 +1135,9 @@ export default function LessonPage() {
           </Typography>
         </DialogContent>
         <DialogActions>
-          <Button onClick={() => handleRecompute('auto')}>自动重算</Button>
-          <Button onClick={() => handleRecompute('fixed120')}>固定 120 BPM</Button>
-          <Button variant="contained" onClick={() => handleRecompute('manual_first_beat')}>
+          <Button disabled={recomputing} onClick={() => handleRecompute('auto')}>自动重算</Button>
+          <Button disabled={recomputing} onClick={() => handleRecompute('fixed120')}>固定 120 BPM</Button>
+          <Button disabled={recomputing} variant="contained" onClick={() => handleRecompute('manual_first_beat')}>
             手动标第一拍
           </Button>
         </DialogActions>
@@ -844,13 +1146,15 @@ export default function LessonPage() {
       <Dialog
         open={shortcutHelpOpen}
         onClose={() => setShortcutHelpOpen(false)}
+        container={playerDialogContainer}
+        PaperProps={playerDialogPaperProps}
         fullWidth
         maxWidth="sm"
       >
         <DialogTitle>扒舞快捷键</DialogTitle>
         <DialogContent>
           <Typography variant="body2" color="text.secondary" sx={{ mb: 2 }}>
-            先点击一次播放器，再按快捷键。输入框和浏览器组合键不会被占用。
+            页面内可直接使用快捷键，无需先点击播放器。输入框、菜单和弹窗内不触发练舞快捷键，浏览器组合键仍保留。
           </Typography>
           {SHORTCUT_GROUPS.map((group) => (
             <Box key={group.title} sx={{ mb: 2 }}>
@@ -886,12 +1190,37 @@ export default function LessonPage() {
         </DialogActions>
       </Dialog>
 
+      <Dialog open={jumpDialogOpen} onClose={() => setJumpDialogOpen(false)} container={playerDialogContainer} PaperProps={playerDialogPaperProps} fullWidth maxWidth="xs">
+        <Box component="form" onSubmit={(event) => { event.preventDefault(); handleJumpToTime() }}>
+          <DialogTitle>跳到时间</DialogTitle>
+          <DialogContent>
+            <TextField
+              autoFocus
+              fullWidth
+              margin="dense"
+              label="播放位置"
+              value={jumpTime}
+              error={jumpTimeError}
+              helperText={jumpTimeError ? '请输入有效时间，例如 83.4 或 01:23.400' : '秒数、分:秒 或 时:分:秒；保持当前播放或暂停状态'}
+              onChange={(event) => { setJumpTime(event.target.value); setJumpTimeError(false) }}
+              onFocus={(event) => event.target.select()}
+              inputProps={{ inputMode: 'decimal' }}
+            />
+          </DialogContent>
+          <DialogActions>
+            <Button onClick={() => setJumpDialogOpen(false)}>取消</Button>
+            <Button type="submit" variant="contained">跳转</Button>
+          </DialogActions>
+        </Box>
+      </Dialog>
+
       <Snackbar
         open={!!snack}
         autoHideDuration={2500}
         onClose={() => setSnack(null)}
         message={snack ?? ''}
       />
+      {stage0aDiagnostics.enabled && <PerformanceDiagnosticsPanel />}
     </Box>
   )
 }

@@ -14,6 +14,27 @@ DATA_DIR = os.getenv("DANCE_TEACHER_DATA_DIR", os.path.join(BACKEND_DIR, "data")
 TASKS_DIR = os.path.join(DATA_DIR, "tasks")
 UPLOAD_DIR = os.path.join(DATA_DIR, "uploads")
 WAV_DIR = os.path.join(DATA_DIR, "wav")
+STAGE0A_RESULTS_DIR = os.path.join(
+    DATA_DIR, "performance", "stage0a", "raw"
+)
+
+# Stage 0A performance diagnostics are deliberately opt-in.  The router is
+# registered in every build so a benchmark image and the normal local image
+# stay identical, but its handlers return 404 unless this flag is enabled.
+# Read the environment at request time (rather than once at import time) so
+# tests and one-off benchmark launches can toggle it without changing product
+# configuration.
+PERF_DIAGNOSTICS_ENV = "PERF_DIAGNOSTICS"
+
+
+def performance_diagnostics_enabled() -> bool:
+    """Return whether the development-only Stage 0A API is enabled."""
+    return os.getenv(PERF_DIAGNOSTICS_ENV, "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }
 
 # Video constraints (PRD §7 / system design §7).
 MAX_FILE_MB = 500

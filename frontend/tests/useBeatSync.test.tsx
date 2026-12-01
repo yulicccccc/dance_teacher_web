@@ -3,7 +3,7 @@ import { createRef, type RefObject } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react'
 import { useBeatSync } from '../src/hooks/useBeatSync'
-import type { Segment } from '../src/types/api'
+import type { ABLoop, Segment } from '../src/types/api'
 
 // Flag the React act() environment so state updates inside rAF flush correctly.
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -89,9 +89,20 @@ interface Props {
   loop: boolean
   offset: number
   beatDuration: number
+  abLoop?: ABLoop | null
+  loopCount?: number | null
 }
 function Harness(props: Props) {
-  last = useBeatSync(props.videoRef, props.segments, props.loop, props.offset, props.beatDuration)
+  last = useBeatSync(
+    props.videoRef,
+    props.segments,
+    props.loop,
+    props.offset,
+    props.beatDuration,
+    undefined,
+    props.abLoop ?? null,
+    props.loopCount ?? null,
+  )
   return null
 }
 
@@ -102,6 +113,8 @@ function makeVideo() {
   let current = 0
   const timeLog: number[] = []
   const video = document.createElement('video') as HTMLVideoElement & { __timeLog: number[] }
+  // This harness advances playback frames, so model a playing media element.
+  Object.defineProperty(video, 'paused', { configurable: true, get: () => false })
   Object.defineProperty(video, 'currentTime', {
     configurable: true,
     get: () => current,
@@ -456,5 +469,142 @@ describe('真实失败复现：回跳落点有 ±30ms 偏差时不级联', () =>
     expect(soughtToSeg1Start).toBe(false)
     root.unmount()
     container.remove()
+  })
+
+  it('single-loop seeked 延迟到播放头超出容差后，仍消费原回跳且不重锁上一小节', () => {
+    const { video, timeLog, root, container } = setup({
+      segments: makeSegments(),
+      loop: true,
+      offset: 0,
+      beatDuration: 0.5,
+    })
+    act(() => {
+      video.currentTime = 8.0
+      video.dispatchEvent(new Event('seeked'))
+    })
+    step()
+
+    // Cross seg3's padded end. The engine requests 7.5s and queues seeked,
+    // but emulate a busy camera/canvas main thread by withholding that event.
+    act(() => {
+      video.currentTime = 12.5
+    })
+    frame()
+    expect(video.currentTime).toBeCloseTo(7.5, 5)
+
+    // Playback has already advanced 300ms: beyond the 250ms landing tolerance.
+    // An intervening rAF must not discard the still-in-flight programmatic guard.
+    act(() => {
+      video.currentTime = 7.8
+    })
+    frame()
+    flushSeeked()
+
+    // If the delayed seeked were misread as a user scrub, the target would
+    // become seg2 and 8.5s would immediately jump to seg2's padded start 3.5s.
+    timeLog.length = 0
+    act(() => {
+      video.currentTime = 8.5
+    })
+    frame()
+    expect(timeLog.some((time) => Math.abs(time - 3.5) < 1e-3)).toBe(false)
+    expect(video.currentTime).toBeCloseTo(8.5, 5)
+
+    root.unmount()
+    container.remove()
+  })
+
+  it('AB seeked 延迟超出容差时不重置循环次数', () => {
+    const abLoop: ABLoop = {
+      aTime: 8,
+      bTime: 10,
+      enabled: true,
+      createdAt: 0,
+    }
+    const { video, timeLog, root, container } = setup({
+      segments: makeSegments(),
+      loop: false,
+      offset: 0,
+      beatDuration: 0.5,
+      abLoop,
+      loopCount: 2,
+    })
+    act(() => {
+      video.currentTime = 8
+      video.dispatchEvent(new Event('seeked'))
+    })
+    step()
+
+    // First B crossing loops to A, but keep its seeked pending while playback
+    // advances 300ms beyond the landing tolerance and another rAF runs.
+    act(() => {
+      video.currentTime = 10
+    })
+    frame()
+    expect(video.currentTime).toBeCloseTo(8, 5)
+    act(() => {
+      video.currentTime = 8.3
+    })
+    frame()
+    flushSeeked()
+
+    // loopCount=2 exits at the second B crossing. Misclassifying the delayed
+    // seeked as a user seek resets the count and incorrectly jumps to A again.
+    timeLog.length = 0
+    act(() => {
+      video.currentTime = 10
+    })
+    frame()
+    expect(timeLog.some((time) => Math.abs(time - 8) < 1e-3)).toBe(false)
+    expect(video.currentTime).toBeCloseTo(10, 5)
+
+    root.unmount()
+    container.remove()
+  })
+
+  it('浏览器遗漏 seeked 时 guard 会超时释放，后续真实拖动仍能重锁', () => {
+    let now = 1_000
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now)
+    const { video, timeLog, root, container } = setup({
+      segments: makeSegments(),
+      loop: true,
+      offset: 0,
+      beatDuration: 0.5,
+    })
+    act(() => {
+      video.currentTime = 8
+      video.dispatchEvent(new Event('seeked'))
+    })
+    step()
+
+    act(() => {
+      video.currentTime = 12.5
+    })
+    frame()
+    expect(video.currentTime).toBeCloseTo(7.5, 5)
+    // Drop the queued event entirely, then advance beyond the 5s watchdog.
+    pendingSeeked = []
+    now += 5_001
+    act(() => {
+      video.currentTime = 7.8
+    })
+    frame()
+
+    // A later real scrub must not be swallowed by the expired programmatic
+    // guard; it re-locks to seg5, whose padded restart is 15.5s.
+    act(() => {
+      video.currentTime = 16
+      video.dispatchEvent(new Event('seeked'))
+    })
+    timeLog.length = 0
+    act(() => {
+      video.currentTime = 20
+    })
+    frame()
+    expect(timeLog.some((time) => Math.abs(time - 15.5) < 1e-3)).toBe(true)
+
+    root.unmount()
+    container.remove()
+    nowSpy.mockRestore()
   })
 })

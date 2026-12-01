@@ -21,6 +21,17 @@ import CompareMode from '../src/components/CompareMode'
 import { useLessonStore } from '../src/store/lessonStore'
 import type { Segment } from '../src/types/api'
 
+// This suite verifies transport/layout, not browser audio capture. Give it a
+// valid music track instead of relying on the former silent-recording fallback.
+vi.mock('../src/audio/countVoiceAudio', () => ({
+  prepareComparisonAudio: vi.fn(async () => ({
+    track: { kind: 'audio', readyState: 'live' },
+    cleanup: vi.fn(),
+    waitForAudio: vi.fn(async () => {}),
+  })),
+  playCountVoice: vi.fn(async () => {}),
+}))
+
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT =
   true
 

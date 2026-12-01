@@ -47,11 +47,24 @@ type LegacyLessonProgress = Partial<LessonProgress> & {
   loopSegment?: boolean
 }
 
+/** One course-scoped checkpoint. Only the small built-in demo stores prior audio-grid data here. */
+export type RhythmUndo =
+  | { kind: 'consumed'; revision: string | null }
+  | {
+    kind: 'offset' | 'server' | 'demo'
+    revision: string | null
+    beatOffset: number
+    droppedLearned: number[]
+    droppedLoopIds: number[]
+    previousDemoResult?: AnalysisResult
+  }
+
 export interface CourseProgress {
   videoName: string
   taskId: string
   result: AnalysisResult
   progress: LessonProgress
+  rhythmUndo?: RhythmUndo
   _resultKey?: string
 }
 
@@ -150,7 +163,7 @@ async function idbGet(key: string): Promise<unknown | undefined> {
   }
 }
 
-async function idbSet(key: string, value: unknown): Promise<void> {
+async function idbSet(key: string, value: unknown): Promise<boolean> {
   try {
     const db = await openDB()
     await new Promise<void>((resolve, reject) => {
@@ -158,11 +171,11 @@ async function idbSet(key: string, value: unknown): Promise<void> {
       tx.objectStore(STORE_NAME).put(value, key)
       tx.oncomplete = () => resolve()
       tx.onerror = () => reject(tx.error)
+      tx.onabort = () => reject(tx.error)
       db.close()
     })
-  } catch {
-    // best effort; localStorage fallback will be attempted
-  }
+    return true
+  } catch { return false }
 }
 
 export async function loadStore(): Promise<ProgressStore> {
@@ -187,42 +200,49 @@ export async function loadStore(): Promise<ProgressStore> {
   }
 }
 
-export async function saveStore(store: ProgressStore): Promise<void> {
+export async function saveStore(store: ProgressStore): Promise<boolean> {
   const toSave: ProgressStore = { version: 1, courses: {} }
-  const persist = async (target: ProgressStore) => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(target))
+  const persist = () => {
+    // Read the latest snapshot after asynchronous IDB work; write only the
+    // supplied courses. An older tab must not overwrite unrelated courses.
+    const raw = localStorage.getItem(STORAGE_KEY)
+    const latest = raw ? JSON.parse(raw) as ProgressStore : null
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      ...toSave,
+      courses: { ...latest?.courses, ...toSave.courses },
+    }))
+  }
+  const commit = () => typeof navigator !== 'undefined' && navigator.locks
+    ? navigator.locks.request(STORAGE_KEY, persist)
+    : persist()
+  const spill = async (vid: string, course: CourseProgress) => {
+    if (!course.result) return
+    const key = `result:${vid}`
+    if (await idbSet(key, course.result)) {
+      toSave.courses[vid] = {
+        ...course, result: undefined as unknown as AnalysisResult, _resultKey: key,
+      }
+    }
   }
   for (const [vid, course] of Object.entries(store.courses)) {
-    const resultJson = JSON.stringify(course.result)
-    if (resultJson.length > SIZE_THRESHOLD && typeof indexedDB !== 'undefined') {
-      const key = `result:${vid}`
-      await idbSet(key, course.result)
-      toSave.courses[vid] = {
-        ...course,
-        result: undefined as unknown as AnalysisResult,
-        _resultKey: key,
-      }
-    } else {
-      toSave.courses[vid] = course
+    toSave.courses[vid] = course
+    if ((JSON.stringify(course.result)?.length ?? 0) > SIZE_THRESHOLD) {
+      await spill(vid, course)
     }
   }
   try {
-    await persist(toSave)
+    await commit()
+    return true
   } catch {
     // quota still exceeded: push every result to IDB and retry
     try {
       for (const [vid, course] of Object.entries(store.courses)) {
-        const key = `result:${vid}`
-        await idbSet(key, course.result)
-        toSave.courses[vid] = {
-          ...course,
-          result: undefined as unknown as AnalysisResult,
-          _resultKey: key,
-        }
+        if (toSave.courses[vid].result) await spill(vid, course)
       }
-      await persist(toSave)
+      await commit()
+      return true
     } catch {
-      // give up gracefully; in-memory state still works for this session
+      return false
     }
   }
 }
@@ -231,6 +251,8 @@ export async function saveStore(store: ProgressStore): Promise<void> {
 export function useLocalProgress() {
   const storeRef = useRef<ProgressStore>({ version: 1, courses: {} })
   const [ready, setReady] = useState(false)
+  const [saveFailed, setSaveFailed] = useState(false)
+  const pendingSave = useRef<Promise<void>>(Promise.resolve())
 
   useEffect(() => {
     let cancelled = false
@@ -246,8 +268,15 @@ export function useLocalProgress() {
     }
   }, [])
 
-  const persist = useCallback(async () => {
-    await saveStore(storeRef.current)
+  const persist = useCallback((videoId: string) => {
+    const pending = pendingSave.current.then(async () => {
+      const course = storeRef.current.courses[videoId]
+      if (!course) return
+      const saved = await saveStore({ version: 1, courses: { [videoId]: course } })
+      setSaveFailed(!saved)
+    })
+    pendingSave.current = pending.catch(() => { setSaveFailed(true) })
+    return pendingSave.current
   }, [])
 
   const getCourse = useCallback((videoId: string): CourseProgress | undefined => {
@@ -261,7 +290,7 @@ export function useLocalProgress() {
   const saveCourse = useCallback(
     async (videoId: string, course: CourseProgress) => {
       storeRef.current.courses[videoId] = course
-      await persist()
+      await persist(videoId)
     },
     [persist],
   )
@@ -271,7 +300,7 @@ export function useLocalProgress() {
       const c = storeRef.current.courses[videoId]
       if (!c) return
       c.progress = { ...c.progress, ...patch, updatedAt: new Date().toISOString() }
-      await persist()
+      await persist(videoId)
     },
     [persist],
   )
@@ -285,10 +314,10 @@ export function useLocalProgress() {
       else set.delete(seg)
       c.progress.learnedSegments = sortSegments(Array.from(set))
       c.progress.updatedAt = new Date().toISOString()
-      await persist()
+      await persist(videoId)
     },
     [persist],
   )
 
-  return { ready, getCourse, getAll, saveCourse, updateProgress, markLearned }
+  return { ready, getCourse, getAll, saveCourse, updateProgress, markLearned, saveFailed }
 }

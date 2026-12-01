@@ -46,6 +46,12 @@ def test_result_for_unknown_task_returns_404():
     assert r.json()["code"] == "TASK_NOT_FOUND"
 
 
+def test_waveform_for_unknown_task_returns_404():
+    r = client.get(f"/api/v1/analysis/{uuid.uuid4()}/waveform")
+    assert r.status_code == 404
+    assert r.json()["code"] == "TASK_NOT_FOUND"
+
+
 def test_upload_missing_params_returns_400_invalid_request():
     # No body at all -> INVALID_REQUEST
     r = client.post("/api/v1/upload")
@@ -231,3 +237,26 @@ def test_api_recompute_unknown_task_404():
     )
     assert r.status_code == 404
     assert r.json()["code"] == "TASK_NOT_FOUND"
+
+
+def test_waveform_requires_the_persisted_analysis_wav(injected_task):
+    r = client.get(f"/api/v1/analysis/{injected_task}/waveform")
+    assert r.status_code == 409
+    assert r.json()["code"] == "WAVEFORM_NOT_AVAILABLE"
+
+
+def test_waveform_returns_compact_cached_peaks(injected_task):
+    from .conftest import SAMPLE_WAV, WAV_DIR
+
+    wav_path = os.path.join(WAV_DIR, "waveform-api.wav")
+    with open(SAMPLE_WAV, "rb") as source, open(wav_path, "wb") as target:
+        target.write(source.read())
+    task_manager._tasks[injected_task].wav_path = wav_path
+
+    r = client.get(f"/api/v1/analysis/{injected_task}/waveform?points=64")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["version"] == 1
+    assert body["peakCount"] == 64
+    assert len(body["peaks"]) == 64
+    assert all(0 <= peak <= 1 for peak in body["peaks"])

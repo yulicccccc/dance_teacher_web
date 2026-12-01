@@ -113,15 +113,19 @@ interface Props {
   offset: number
   beatDuration: number
   abLoop?: ABLoop | null
+  loopMode?: 'single' | 'multi'
+  loopCount?: number
 }
 function Harness(props: Props) {
-  last = useBeatSync(props.videoRef, props.segments, props.loop, props.offset, props.beatDuration, undefined, props.abLoop ?? null)
+  last = useBeatSync(props.videoRef, props.segments, props.loop, props.offset, props.beatDuration, undefined, props.abLoop ?? null, props.loopCount ?? null, props.loopMode, [5])
   return null
 }
 
 function makeVideo() {
   let current = 0
   const video = document.createElement('video') as HTMLVideoElement & { __timeLog: number[] }
+  // This harness advances playback frames, so model a playing media element.
+  Object.defineProperty(video, 'paused', { configurable: true, get: () => false })
   Object.defineProperty(video, 'currentTime', {
     configurable: true,
     get: () => current,
@@ -312,6 +316,46 @@ describe('QA 独立回归 — 上升沿: 开启循环即锁定当前小节 (lock
 // 3) CLAMP: first/last segments must not loop before t=0 or past media end.
 // =============================================================================
 describe('QA 独立回归 — 边界: 首/尾小节循环窗口被夹在媒体范围内', () => {
+  it.each([
+    ['single', 17.2, 17.2, undefined],
+    ['single', 17.25, 17.2, undefined],
+    ['multi', 17.2, 17.2, undefined],
+    ['single', 17.2, 17.2, 2],
+  ] as const)('loops a partial tail in %s (grid %s, media %s, limit %s)', (loopMode, gridEnd, duration, loopCount) => {
+    const segments = makeSegments()
+    segments[4] = { ...segments[4], endTime: gridEnd, beats: [16, 16.5, 17] }
+    const { video, root, container } = setup({ segments, loop: true, offset: 0, beatDuration: 0.5, loopMode, loopCount })
+    let paused = true
+    Object.defineProperties(video, {
+      duration: { value: duration },
+      ended: { get: () => video.currentTime === duration },
+      paused: { get: () => paused },
+    })
+    try {
+      userSeek(video, 16)
+      stepFrame()
+      userSeek(video, duration)
+      stepFrame()
+      expect(video.play).not.toHaveBeenCalled()
+      userSeek(video, 16)
+      for (let i = 1; i <= 2; i++) {
+        paused = false
+        video.currentTime = duration - 0.05
+        stepFrame()
+        paused = true
+        video.currentTime = duration
+        video.dispatchEvent(new Event('ended'))
+        stepFrame()
+        const exhausted = i === loopCount
+        expect(video.currentTime).toBe(exhausted ? duration : 15.5)
+        expect(video.play).toHaveBeenCalledTimes(exhausted ? i - 1 : i)
+      }
+    } finally {
+      act(() => root.unmount())
+      container.remove()
+    }
+  })
+
   it('enable loop at segment 1 (t=0) → loopStart clamps to 0 (no negative start)', () => {
     const { video, root, container } = setup({
       segments: makeSegments(),

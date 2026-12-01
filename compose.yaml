@@ -9,9 +9,22 @@ services:
     init: true
     restart: unless-stopped
     ports:
-      - "${DANCE_TEACHER_PORT:-8000}:8000"
+      # Normal launch keeps the existing all-interface binding. Stage 0A sets
+      # DANCE_TEACHER_BIND_HOST=127.0.0.1 so its write-capable diagnostic API
+      # is never exposed to the LAN.
+      - "${DANCE_TEACHER_BIND_HOST:-0.0.0.0}:${DANCE_TEACHER_PORT:-8000}:8000"
     environment:
       NUMBA_CACHE_DIR: /var/cache/dance-teacher-numba
+      # Stage 0A diagnostics stay disabled in every normal one-click launch.
+      # The benchmark runner opts in explicitly and supplies reproducibility
+      # metadata that cannot be discovered from inside Docker.
+      PERF_DIAGNOSTICS: "${PERF_DIAGNOSTICS:-0}"
+      APP_GIT_COMMIT: "${APP_GIT_COMMIT:-unknown}"
+      STAGE0A_BASELINE_COMMIT: "${STAGE0A_BASELINE_COMMIT:-unknown}"
+      STAGE0A_GIT_DIRTY: "${STAGE0A_GIT_DIRTY:-}"
+      DANCE_TEACHER_HOST_MACHINE: "${DANCE_TEACHER_HOST_MACHINE:-unknown}"
+      DANCE_TEACHER_HOST_CPU: "${DANCE_TEACHER_HOST_CPU:-unknown}"
+      DANCE_TEACHER_HOST_OS: "${DANCE_TEACHER_HOST_OS:-unknown}"
     volumes:
       - ./backend/data:/app/data
       - numba-cache:/var/cache/dance-teacher-numba

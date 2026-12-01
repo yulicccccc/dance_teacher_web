@@ -4,6 +4,9 @@ import FullscreenExitIcon from '@mui/icons-material/FullscreenExit'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import BeatOverlay from './BeatOverlay'
 import type { LoopMode } from '../store/lessonStore'
+import type { BeatStepBehavior } from '../hooks/useBeatSync'
+import { dispatchPlayerShortcut, type PlayerShortcutActions } from '../utils/playerShortcuts'
+import { hasPlayerFullscreen, togglePlayerFullscreen } from '../utils/fullscreen'
 
 interface Props {
   src: string
@@ -14,8 +17,8 @@ interface Props {
   pulse: boolean
   /** Single-click / keyboard playback toggle supplied by the page controller. */
   onTogglePlay?: () => void
-  /** Seek to the adjacent beat and pause (1 = next, -1 = previous). */
-  stepBeat?: (dir: 1 | -1) => void
+  /** Seek to the adjacent beat; keyboard preserves state, Shift+double-click freezes. */
+  stepBeat?: (dir: 1 | -1, behavior?: BeatStepBehavior) => void
   onPrevSegment?: () => void
   onNextSegment?: () => void
   onAdjustPlaybackRate?: (dir: 1 | -1) => void
@@ -31,6 +34,10 @@ interface Props {
   onToggleMetronome?: () => void
   onToggleLearned?: () => void
   onShowShortcuts?: () => void
+  onJumpToTime?: () => void
+  shortcutsEnabled?: boolean
+  /** When comparing, fullscreen the visible comparison display, not this hidden video. */
+  fullscreenTargetRef?: RefObject<HTMLDivElement>
   /** Beat dot click-through from the overlay (0-based dot index). When the
    *  overlay is used as a *segment* selector the parent passes `total` equal to
    *  the segment count so the dot count matches the selectable sections. */
@@ -38,6 +45,7 @@ interface Props {
   /** Number of overlay dots. Defaults to 8 (a single phrase's beat count); the
    *  parent passes the segment count when the dots act as a section selector. */
   total?: number
+  currentSegment?: number
 }
 
 /**
@@ -74,8 +82,12 @@ export default function VideoPlayer({
   onToggleMetronome,
   onToggleLearned,
   onShowShortcuts,
+  onJumpToTime,
+  shortcutsEnabled = true,
+  fullscreenTargetRef,
   onDotClick,
   total,
+  currentSegment,
 }: Props) {
   const mirrorSx: SxProps<Theme> = mirror
     ? { transform: 'scaleX(-1)' }
@@ -83,7 +95,14 @@ export default function VideoPlayer({
   // Container ref for the Fullscreen API.
   const containerRef = useRef<HTMLDivElement | null>(null)
   const singleClickTimerRef = useRef<number | null>(null)
+  const shortcutsRef = useRef<PlayerShortcutActions>({})
   const [isFullscreen, setIsFullscreen] = useState(false)
+
+  useEffect(() => {
+    const onShortcut = (event: KeyboardEvent) => dispatchPlayerShortcut(event, shortcutsRef.current)
+    document.addEventListener('keydown', onShortcut)
+    return () => document.removeEventListener('keydown', onShortcut)
+  }, [])
 
   useEffect(() => {
     const video = videoRef.current as
@@ -94,8 +113,8 @@ export default function VideoPlayer({
     }
     const onChange = () => {
       setIsFullscreen(
-        document.fullscreenElement === containerRef.current ||
-          webkitDocument.webkitFullscreenElement === containerRef.current ||
+        document.fullscreenElement === (fullscreenTargetRef?.current ?? containerRef.current) ||
+          webkitDocument.webkitFullscreenElement === (fullscreenTargetRef?.current ?? containerRef.current) ||
           video?.webkitDisplayingFullscreen === true,
       )
     }
@@ -112,7 +131,7 @@ export default function VideoPlayer({
         window.clearTimeout(singleClickTimerRef.current)
       }
     }
-  }, [videoRef])
+  }, [videoRef, fullscreenTargetRef])
 
   const cancelPendingSingleClick = () => {
     if (singleClickTimerRef.current === null) return
@@ -131,55 +150,24 @@ export default function VideoPlayer({
     }, 220)
   }
 
-  const stepBeatFromKeyboard = (dir: 1 | -1) => {
-    if (!stepBeat) return
-    const video = videoRef.current
-    const wasPlaying = video?.paused === false
-    // The shared beat-step primitive intentionally freezes for mouse
-    // double-click inspection. Keyboard stepping has a different contract:
-    // retain the state the learner had immediately before pressing the key.
-    stepBeat(dir)
-    if (wasPlaying && video) {
-      void video.play().catch(() => undefined)
-    }
+  const toggleFullscreen = () => {
+    togglePlayerFullscreen(fullscreenTargetRef?.current ?? containerRef.current,
+      fullscreenTargetRef ? null : videoRef.current)
   }
 
-  const toggleFullscreen = () => {
-    const el = containerRef.current
-    if (!el) return
-    const webkitDocument = document as Document & {
-      webkitFullscreenElement?: Element | null
-      webkitExitFullscreen?: () => Promise<void> | void
-    }
-    const fullscreenElement =
-      document.fullscreenElement ?? webkitDocument.webkitFullscreenElement
-    if (fullscreenElement) {
-      if (document.exitFullscreen) void document.exitFullscreen()
-      else void webkitDocument.webkitExitFullscreen?.()
-      return
-    }
-    const enterNativeVideoFullscreen = () => {
-      const video = videoRef.current as
-        | (HTMLVideoElement & { webkitEnterFullscreen?: () => void })
-        | null
-      video?.webkitEnterFullscreen?.()
-    }
-    // Standard Fullscreen API, with wrapper/video fallbacks for Safari/iPhone.
-    const request =
-      el.requestFullscreen ??
-      (el as HTMLDivElement & {
-        webkitRequestFullscreen?: () => Promise<void> | void
-      })
-        .webkitRequestFullscreen
-    if (!request) {
-      enterNativeVideoFullscreen()
-      return
-    }
-    try {
-      void Promise.resolve(request.call(el)).catch(enterNativeVideoFullscreen)
-    } catch {
-      enterNativeVideoFullscreen()
-    }
+  shortcutsRef.current = {
+    enabled: shortcutsEnabled,
+    beforeAction: cancelPendingSingleClick,
+    onTogglePlay, stepBeat, onPrevSegment, onNextSegment,
+    onAdjustPlaybackRate, onResetPlaybackRate, onToggleLoop, onSelectLoopMode,
+    onSetA, onSetB, onClearAB, onToggleMirror, onToggleBeatMirror,
+    onToggleVoice, onToggleMetronome, onToggleLearned, onShowShortcuts, onJumpToTime,
+    onFullscreen: toggleFullscreen,
+    onExitFullscreen: hasPlayerFullscreen(videoRef.current) ? () => {
+      // Escape may already have exited native fullscreen before this key event.
+      // Never turn that exit into a fresh fullscreen request via a stale render.
+      if (hasPlayerFullscreen(videoRef.current)) toggleFullscreen()
+    } : undefined,
   }
 
   return (
@@ -188,121 +176,20 @@ export default function VideoPlayer({
       className="relative w-full aspect-video bg-black rounded-xl overflow-hidden"
       role="region"
       tabIndex={0}
-      aria-label="视频播放区：单击播放或暂停；双击左侧上一拍、中间全屏、右侧下一拍；键盘逐拍保持原播放状态；按问号查看全部快捷键"
-      title="单击播放/暂停 · 双击逐拍定格/全屏 · 键盘逐拍保持播放状态 · 按 ? 查看全部快捷键"
+      aria-label="视频播放区：单击播放或暂停；双击任意位置全屏；Shift加双击左侧上一拍、右侧下一拍定格；按问号查看全部快捷键"
+      title="单击播放/暂停 · 双击全屏 · Shift+双击左右逐拍定格 · 按 ? 查看全部快捷键"
       onClick={schedulePlaybackToggle}
-      // Physical LEFT / CENTRE / RIGHT thirds keep the gesture independent of
-      // video mirroring: previous beat / fullscreen / next beat.
       onDoubleClick={(e) => {
         e.preventDefault()
+        e.stopPropagation()
         cancelPendingSingleClick()
         const el = containerRef.current
         if (!el) return
         const rect = el.getBoundingClientRect()
         const relativeX = e.clientX - rect.left
-        if (relativeX < rect.width / 3) stepBeat?.(-1)
-        else if (relativeX > (rect.width * 2) / 3) stepBeat?.(1)
+        if (e.shiftKey && relativeX < rect.width / 3) stepBeat?.(-1)
+        else if (e.shiftKey && relativeX > (rect.width * 2) / 3) stepBeat?.(1)
         else toggleFullscreen()
-      }}
-      onKeyDown={(e) => {
-        if (e.target !== e.currentTarget) return
-        // Preserve browser and operating-system shortcuts such as Cmd/Ctrl+R.
-        if (e.metaKey || e.ctrlKey || e.altKey) return
-        const key = e.key.toLowerCase()
-        const loopModeShortcut = e.code.match(/^(?:Digit|Numpad)([1-6])$/)
-        if (key === ' ' || key === 'enter' || key === 'k') {
-          e.preventDefault()
-          if (!e.repeat) onTogglePlay?.()
-        } else if (
-          e.shiftKey &&
-          (e.code === 'Comma' || key === '<' || key === '《')
-        ) {
-          e.preventDefault()
-          onAdjustPlaybackRate?.(-1)
-        } else if (
-          e.shiftKey &&
-          (e.code === 'Period' || key === '>' || key === '》')
-        ) {
-          e.preventDefault()
-          onAdjustPlaybackRate?.(1)
-        } else if (e.code === 'Comma' || key === ',' || key === '，') {
-          e.preventDefault()
-          stepBeatFromKeyboard(-1)
-        } else if (e.code === 'Period' || key === '.' || key === '。') {
-          e.preventDefault()
-          stepBeatFromKeyboard(1)
-        } else if (
-          (e.shiftKey && key === 'arrowleft') ||
-          (!e.shiftKey && (e.code === 'BracketLeft' || key === '[' || key === '【'))
-        ) {
-          e.preventDefault()
-          onPrevSegment?.()
-        } else if (
-          (e.shiftKey && key === 'arrowright') ||
-          (!e.shiftKey && (e.code === 'BracketRight' || key === ']' || key === '】'))
-        ) {
-          e.preventDefault()
-          onNextSegment?.()
-        } else if (key === 'arrowleft') {
-          e.preventDefault()
-          stepBeatFromKeyboard(-1)
-        } else if (key === 'arrowright') {
-          e.preventDefault()
-          stepBeatFromKeyboard(1)
-        } else if (e.code === 'Minus' || e.code === 'NumpadSubtract' || key === '-') {
-          e.preventDefault()
-          onAdjustPlaybackRate?.(-1)
-        } else if (
-          e.code === 'Equal' ||
-          e.code === 'NumpadAdd' ||
-          key === '=' ||
-          key === '+'
-        ) {
-          e.preventDefault()
-          onAdjustPlaybackRate?.(1)
-        } else if (e.code === 'Digit0' || e.code === 'Numpad0' || key === '0') {
-          e.preventDefault()
-          if (!e.repeat) onResetPlaybackRate?.()
-        } else if (key === 'r') {
-          e.preventDefault()
-          if (!e.repeat) onToggleLoop?.()
-        } else if (key === 'm') {
-          e.preventDefault()
-          if (!e.repeat) {
-            if (e.shiftKey) onToggleBeatMirror?.()
-            else onToggleMirror?.()
-          }
-        } else if (key === 'c') {
-          e.preventDefault()
-          if (!e.repeat) {
-            if (e.shiftKey) onToggleMetronome?.()
-            else onToggleVoice?.()
-          }
-        } else if (key === 'd') {
-          e.preventDefault()
-          if (!e.repeat) onToggleLearned?.()
-        } else if (!e.shiftKey && loopModeShortcut) {
-          e.preventDefault()
-          if (!e.repeat) {
-            const modes: LoopMode[] = ['current', 'front', 'back', 'single', 'multi', 'ab']
-            onSelectLoopMode?.(modes[Number(loopModeShortcut[1]) - 1])
-          }
-        } else if (key === 'a') {
-          e.preventDefault()
-          if (!e.repeat) onSetA?.()
-        } else if (key === 'b') {
-          e.preventDefault()
-          if (!e.repeat) onSetB?.()
-        } else if (key === 'x') {
-          e.preventDefault()
-          if (!e.repeat) onClearAB?.()
-        } else if (key === 'f') {
-          e.preventDefault()
-          if (!e.repeat) toggleFullscreen()
-        } else if (key === '?') {
-          e.preventDefault()
-          if (!e.repeat) onShowShortcuts?.()
-        }
       }}
       sx={{ cursor: 'pointer', touchAction: 'manipulation', userSelect: 'none' }}
     >
@@ -314,11 +201,13 @@ export default function VideoPlayer({
         pulse={pulse}
         mirror={beatMirror}
         total={total}
+        currentSegment={currentSegment}
         onDotClick={onDotClick}
       />
       <IconButton
         onClick={(e) => {
           e.stopPropagation()
+          cancelPendingSingleClick()
           toggleFullscreen()
         }}
         // Swallow double-clicks so rapidly toggling fullscreen does not bubble

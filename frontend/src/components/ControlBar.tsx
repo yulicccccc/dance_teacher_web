@@ -24,8 +24,8 @@ import KeyboardIcon from '@mui/icons-material/Keyboard'
 import MusicNoteIcon from '@mui/icons-material/MusicNote'
 import { useLessonStore, type LoopMode } from '../store/lessonStore'
 import { findBeatAt } from '../utils/segmentMath'
-import { formatDuration } from '../utils/format'
 import type { Segment, ABLoop } from '../types/api'
+import WaveformTimeline from './WaveformTimeline'
 import {
   unlockCountVoiceAudio,
   unlockMetronomeAudio,
@@ -40,19 +40,24 @@ interface Props {
   currentSegment: number
   currentTime: number
   duration: number
+  waveformPeaks?: number[] | null
   onSeekTime: (time: number) => void
   onTogglePlay: () => void
   onPrev: () => void
   onNext: () => void
+  onStepBeat?: (direction: 1 | -1) => void
   onMarkLearned: () => void
   learned: boolean
   segments: Segment[]
   onSetA: () => void
   onSetB: () => void
+  onMoveABPoint: (which: 'a' | 'b', time: number) => void
   onClearAB: () => void
   onCompare: () => void
   comparing?: boolean
   onConfirmBeatOffset?: (offset: number) => void
+  onUndoRhythm?: () => void
+  rhythmBusy?: boolean
   onShowShortcuts?: () => void
 }
 
@@ -64,6 +69,9 @@ function formatABPoint(
 ): string {
   if (!ab) return `${label}: —`
   const time = which === 'a' ? ab.aTime : ab.bTime
+  if ((which === 'a' ? ab.aBeat : ab.bBeat) === 0) {
+    return `${label}: ${time === 0 ? '视频开头' : '视频结尾'} (${time.toFixed(2)}s)`
+  }
   const hit = findBeatAt(segments, time)
   return hit
     ? `${label}: 小节${hit.segIndex}·拍${hit.beatInSeg} (${time.toFixed(2)}s)`
@@ -89,19 +97,24 @@ export default function ControlBar({
   currentSegment,
   currentTime,
   duration,
+  waveformPeaks,
   onSeekTime,
   onTogglePlay,
   onPrev,
   onNext,
+  onStepBeat,
   onMarkLearned,
   learned,
   segments,
   onSetA,
   onSetB,
+  onMoveABPoint,
   onClearAB,
   onCompare,
   comparing = false,
   onConfirmBeatOffset,
+  onUndoRhythm,
+  rhythmBusy = false,
   onShowShortcuts,
 }: Props) {
   const playbackRate = useLessonStore((s) => s.playbackRate)
@@ -113,6 +126,7 @@ export default function ControlBar({
   const loopEnabled = useLessonStore((s) => s.loopEnabled)
   const loopMode = useLessonStore((s) => s.loopMode)
   const setLoopMode = useLessonStore((s) => s.setLoopMode)
+  const setLoopEnabled = useLessonStore((s) => s.setLoopEnabled)
   const toggleLoopEnabled = useLessonStore((s) => s.toggleLoopEnabled)
   const loopSegmentIds = useLessonStore((s) => s.loopSegmentIds)
   const abLoop = useLessonStore((s) => s.abLoop)
@@ -163,12 +177,41 @@ export default function ControlBar({
               ? `循环中 · 多节（第 ${formatSegmentRanges(loopSegmentIds)} 节）`
               : `循环中 · AB（${formatABPoint('', abLoop, 'a', segments).replace(': ', '')} → ${formatABPoint('', abLoop, 'b', segments).replace(': ', '')}）`
 
+  const selectABPoint = (which: 'a' | 'b') => {
+    setLoopMode('ab')
+    if (which === 'a') onSetA()
+    else onSetB()
+  }
+
+  const moveABPoint = (which: 'a' | 'b', time: number) => {
+    setLoopMode('ab')
+    onMoveABPoint(which, time)
+  }
+
+  const toggleABLoop = () => {
+    if (!validAB) return
+    const state = useLessonStore.getState()
+    if (state.loopMode === 'ab' && state.loopEnabled) {
+      setLoopEnabled(false)
+      return
+    }
+    setLoopMode('ab')
+    useLessonStore.getState().setLoopEnabled(true)
+  }
+
   return (
     <Stack spacing={2} sx={{ mt: 2 }} alignItems="center">
       <Stack direction="row" spacing={1} alignItems="center">
         <IconButton onClick={onPrev} disabled={!canPrev} aria-label="上一节">
           <SkipPreviousIcon />
         </IconButton>
+        {onStepBeat && (
+          <Tooltip title="上一拍（, / ←）· 保持当前播放/暂停状态">
+            <Button size="small" onClick={() => onStepBeat(-1)} aria-label="上一拍">
+              上一拍
+            </Button>
+          </Tooltip>
+        )}
         <IconButton
           onClick={onTogglePlay}
           color="primary"
@@ -177,27 +220,32 @@ export default function ControlBar({
         >
           {playing ? <PauseIcon /> : <PlayArrowIcon />}
         </IconButton>
+        {onStepBeat && (
+          <Tooltip title="下一拍（. / →）· 保持当前播放/暂停状态">
+            <Button size="small" onClick={() => onStepBeat(1)} aria-label="下一拍">
+              下一拍
+            </Button>
+          </Tooltip>
+        )}
         <IconButton onClick={onNext} disabled={!canNext} aria-label="下一节">
           <SkipNextIcon />
         </IconButton>
       </Stack>
 
-      <Stack direction="row" spacing={1} alignItems="center" sx={{ width: '100%' }}>
-        <Typography variant="caption" sx={{ minWidth: 42 }}>
-          {formatDuration(currentTime)}
-        </Typography>
-        <Slider
-          min={0}
-          max={Math.max(duration, 0.01)}
-          step={0.01}
-          value={Math.min(currentTime, Math.max(duration, 0.01))}
-          onChange={(_, value) => onSeekTime(value as number)}
-          aria-label="视频播放进度"
-        />
-        <Typography variant="caption" sx={{ minWidth: 42, textAlign: 'right' }}>
-          {formatDuration(duration)}
-        </Typography>
-      </Stack>
+      <WaveformTimeline
+        currentTime={currentTime}
+        duration={duration}
+        peaks={waveformPeaks}
+        segments={segments}
+        abLoop={abLoop}
+        abActive={loopEnabled && loopMode === 'ab' && validAB}
+        onSeekTime={onSeekTime}
+        onSetA={() => selectABPoint('a')}
+        onSetB={() => selectABPoint('b')}
+        onMoveABPoint={moveABPoint}
+        onToggleAB={toggleABLoop}
+        onClearAB={onClearAB}
+      />
 
       <Stack direction="row" spacing={2} alignItems="center" justifyContent="center" flexWrap="wrap">
         <Stack direction="row" spacing={1} alignItems="center">
@@ -391,21 +439,6 @@ export default function ControlBar({
         {!loopEnabled && loopMode === 'multi' && ` · 已选 ${loopSegmentIds.length} 节（在左侧列表勾选）`}
       </Typography>
 
-      {loopMode === 'ab' && (
-        <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
-          <Typography variant="body2" color="text.secondary">AB 循环</Typography>
-          <Button size="small" variant="outlined" onClick={onSetA}>设 A</Button>
-          <Button size="small" variant="outlined" onClick={onSetB}>设 B</Button>
-          <Typography variant="caption">{formatABPoint('A', abLoop, 'a', segments)}</Typography>
-          <Typography variant="caption">{formatABPoint('B', abLoop, 'b', segments)}</Typography>
-          {abLoop && (
-            <Button size="small" variant="text" color="error" onClick={onClearAB}>
-              清除
-            </Button>
-          )}
-        </Stack>
-      )}
-
       <Stack direction="row" spacing={1} alignItems="center" flexWrap="wrap">
         <FormControlLabel
           control={<Switch checked={loopCount != null} onChange={(event) => setLoopCount(event.target.checked ? 5 : null)} />}
@@ -430,7 +463,7 @@ export default function ControlBar({
       </Stack>
 
       <Box sx={{ width: '100%', maxWidth: 520 }}>
-        <Stack direction="row" spacing={1} alignItems="center">
+        <Stack direction="row" spacing={1} alignItems="center" useFlexGap flexWrap="wrap">
           <Typography variant="body2" color="text.secondary" sx={{ whiteSpace: 'nowrap' }}>
             拍点偏移
           </Typography>
@@ -444,6 +477,7 @@ export default function ControlBar({
             valueLabelDisplay="auto"
             valueLabelFormat={(value) => `${Number(value) > 0 ? '+' : ''}${value} 拍`}
             aria-label="拍点偏移草稿（拍）"
+            sx={{ flex: '1 1 72px' }}
           />
           <Typography variant="body2" sx={{ minWidth: 44 }}>
             {draftBeatOffset > 0 ? '+' : ''}{draftBeatOffset} 拍
@@ -451,7 +485,7 @@ export default function ControlBar({
           <Button
             size="small"
             variant="contained"
-            disabled={draftBeatOffset === beatOffset}
+            disabled={rhythmBusy || draftBeatOffset === beatOffset}
             onClick={() =>
               onConfirmBeatOffset
                 ? onConfirmBeatOffset(draftBeatOffset)
@@ -460,6 +494,11 @@ export default function ControlBar({
           >
             重新计算拍子
           </Button>
+          {onUndoRhythm && (
+            <Button size="small" disabled={rhythmBusy} onClick={onUndoRhythm}>
+              撤销上次调拍
+            </Button>
+          )}
         </Stack>
       </Box>
 

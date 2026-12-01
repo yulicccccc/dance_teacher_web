@@ -11,17 +11,17 @@ export interface Segment {
   startBeat?: number
 }
 
-/** A custom A→B loop anchored on beat boundaries (拍子级自定义循环). */
+/** A custom A→B loop anchored on beats or the media endpoints. */
 export interface ABLoop {
   /** Whether the loop is currently active (drives `useBeatSync`). */
   enabled: boolean
-  /** Loop start time on the real video timeline (seconds), aligned to a beat. */
+  /** Loop start time on the real video timeline (seconds). */
   aTime: number
-  /** Loop end time on the real video timeline (seconds), aligned to a beat. */
+  /** Loop end time on the real video timeline (seconds). */
   bTime: number
-  /** Display-only global beat ordinal (1-based) for the A point. */
+  /** Display-only global beat ordinal (1-based); 0 for the media endpoint. */
   aBeat: number
-  /** Display-only global beat ordinal (1-based) for the B point. */
+  /** Display-only global beat ordinal (1-based); 0 for the media endpoint. */
   bBeat: number
 }
 
@@ -34,6 +34,17 @@ export interface AnalysisResult {
   createdAt: string // ISO-8601
   segments: Segment[]
   beatLowConfidence?: boolean
+  rhythm_revision?: string | null
+  can_undo_rhythm?: boolean
+}
+
+/** Cached overview waveform derived from the lesson's canonical analysis WAV. */
+export interface WaveformPeaks {
+  version: number
+  peakCount: number
+  sampleRate: number
+  duration: number
+  peaks: number[]
 }
 
 export type TaskStatusValue =
@@ -74,4 +85,5 @@ export interface RecomputeRequest {
   firstBeatTime?: number
   /** User-typed BPM for the `fixedBpm` mode (range 40-300, validated server-side). */
   bpm?: number
+  rhythm_revision?: string | null
 }

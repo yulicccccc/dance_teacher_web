@@ -3,7 +3,7 @@ import { createRef, type RefObject } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react'
 import { useBeatSync } from '../src/hooks/useBeatSync'
-import type { Segment } from '../src/types/api'
+import type { ABLoop, Segment } from '../src/types/api'
 
 // Flag the React act() environment so state updates inside rAF flush correctly.
 ;(globalThis as unknown as { IS_REACT_ACT_ENVIRONMENT: boolean }).IS_REACT_ACT_ENVIRONMENT = true
@@ -69,8 +69,8 @@ function step() {
 // 2 contiguous 8-beat segments @ 120 BPM (0.5s/beat), 4s each:
 //   seg 1 beats: 0.0 0.5 1.0 1.5 2.0 2.5 3.0 3.5
 //   seg 2 beats: 4.0 4.5 5.0 5.5 6.0 6.5 7.0 7.5
-function makeSegments(): Segment[] {
-  return Array.from({ length: 2 }, (_, i) => {
+function makeSegments(count = 2): Segment[] {
+  return Array.from({ length: count }, (_, i) => {
     const start = i * 4
     return {
       index: i + 1,
@@ -86,7 +86,7 @@ let last: {
   beatIndex: number
   pulse: boolean
   activeSegment: number
-  stepBeat: (dir: 1 | -1) => void
+  stepBeat: (dir: 1 | -1, behavior?: 'freeze' | 'preserve') => void
 } | null = null
 interface Props {
   videoRef: RefObject<HTMLVideoElement>
@@ -94,9 +94,23 @@ interface Props {
   loop: boolean
   offset: number
   beatDuration: number
+  loopMode?: 'current' | 'front' | 'back' | 'single' | 'multi'
+  loopSegmentIds?: number[]
+  abLoop?: ABLoop | null
 }
 function Harness(props: Props) {
-  last = useBeatSync(props.videoRef, props.segments, props.loop, props.offset, props.beatDuration)
+  last = useBeatSync(
+    props.videoRef,
+    props.segments,
+    props.loop,
+    props.offset,
+    props.beatDuration,
+    undefined,
+    props.abLoop,
+    null,
+    props.loopMode,
+    props.loopSegmentIds,
+  )
   return null
 }
 
@@ -286,6 +300,43 @@ describe('stepBeat: 双击跳到相邻拍并暂停定格', () => {
     container.remove()
   })
 
+  it('播放中按键跳拍只 seek，不触碰 pause/play，继续播放', () => {
+    const { video, root, container } = setup({
+      segments: makeSegments(),
+      loop: false,
+      offset: 0,
+      beatDuration: 0.5,
+    })
+    act(() => {
+      void video.play()
+      last!.stepBeat(1, 'preserve')
+    })
+    expect(video.currentTime).toBeCloseTo(0.5, 5)
+    expect(video.pause).not.toHaveBeenCalled()
+    expect(video.play).toHaveBeenCalledTimes(1)
+    expect(video.paused).toBe(false)
+    root.unmount()
+    container.remove()
+  })
+
+  it('暂停中按键跳拍只 seek，不触发播放，保持暂停', () => {
+    const { video, root, container } = setup({
+      segments: makeSegments(),
+      loop: false,
+      offset: 0,
+      beatDuration: 0.5,
+    })
+    act(() => {
+      last!.stepBeat(-1, 'preserve')
+    })
+    expect(video.currentTime).toBeCloseTo(0, 5)
+    expect(video.pause).not.toHaveBeenCalled()
+    expect(video.play).not.toHaveBeenCalled()
+    expect(video.paused).toBe(true)
+    root.unmount()
+    container.remove()
+  })
+
   it('空 segments 时 stepBeat 安全 no-op：不改 currentTime、不调用 pause', () => {
     const { video, root, container } = setup({
       segments: [],
@@ -455,6 +506,144 @@ describe('QA 边界 — 单节循环开启时双击跨小节跳拍', () => {
     ).toBe(true)
 
     root.unmount()
+    container.remove()
+  })
+})
+
+describe('逐拍导航与循环的异步 seek 竞争', () => {
+  it('播放中连续逐拍先更新当前拍循环目标，不等待 seeked 才接受下一拍', () => {
+    const { video, root, container } = setup({
+      segments: makeSegments(), loop: true, offset: 0, beatDuration: 0.5,
+      loopMode: 'current',
+    })
+    act(() => { void video.play() })
+    step()
+
+    // A browser can coalesce rapid seeks into a single delayed seeked event.
+    act(() => {
+      for (let i = 0; i < 9; i++) last!.stepBeat(1, 'preserve')
+    })
+    frame()
+    expect(video.currentTime).toBeCloseTo(4.5)
+    fireSeeked(video)
+    act(() => { last!.stepBeat(-1, 'preserve') })
+    frame()
+    expect(video.currentTime).toBeCloseTo(4)
+    fireSeeked(video)
+    expect(video.paused).toBe(false)
+    expect(video.pause).not.toHaveBeenCalled()
+    const backs = collectLoopBacks(video, 60)
+    expect(backs.length).toBeGreaterThan(0)
+    expect(backs.every((time) => near(time, 3.5))).toBe(true)
+    act(() => root.unmount())
+    container.remove()
+  })
+
+  it('循环回跳尚未送达 seeked 时接受用户连续下一拍', () => {
+    const { video, root, container } = setup({
+      segments: makeSegments(), loop: true, offset: 0, beatDuration: 0.5,
+      loopMode: 'current',
+    })
+    act(() => { void video.play() })
+    step()
+    act(() => { video.currentTime = 1 })
+    frame() // Loop-back has happened, but its seeked event is still pending.
+    expect(video.currentTime).toBeCloseTo(0)
+    act(() => {
+      for (let i = 0; i < 3; i++) last!.stepBeat(1, 'preserve')
+    })
+    flushSeeked()
+    frame()
+    expect(video.currentTime).toBeCloseTo(1.5)
+    const backs = collectLoopBacks(video, 60)
+    expect(backs.length).toBeGreaterThan(0)
+    expect(backs.every((time) => near(time, 1))).toBe(true)
+    act(() => root.unmount())
+    container.remove()
+  })
+
+  for (const mode of ['current', 'front', 'back', 'single', 'multi', 'ab'] as const) {
+    it(`暂停逐拍越过 ${mode} 的循环终点仍定格，不被循环自动播放`, () => {
+      const ids = [1]
+      const ab: ABLoop = { enabled: true, aTime: 0, bTime: 1, aBeat: 1, bBeat: 3 }
+      const { video, root, container } = setup({
+        segments: makeSegments(), loop: mode !== 'ab', offset: 0, beatDuration: 0.5,
+        loopMode: mode === 'ab' ? 'single' : mode,
+        loopSegmentIds: mode === 'multi' ? ids : [],
+        abLoop: mode === 'ab' ? ab : null,
+      })
+      step()
+      const before = mode === 'ab' ? 0.5 : mode === 'front' ? 2.5 : mode === 'multi' ? 4 : 3.5
+      act(() => { video.currentTime = before })
+      fireSeeked(video)
+      act(() => { last!.stepBeat(1, 'preserve') })
+      fireSeeked(video)
+      step()
+      expect(video.currentTime).toBeCloseTo(before + 0.5)
+      expect(video.paused).toBe(true)
+      expect(video.play).not.toHaveBeenCalled()
+      expect(ids).toEqual([1])
+      expect(ab).toEqual({ enabled: true, aTime: 0, bTime: 1, aBeat: 1, bBeat: 3 })
+      act(() => root.unmount())
+      container.remove()
+    })
+  }
+
+  it('多节选择不变，连续跳到后面的已选小节及时重锁循环块', () => {
+    const ids = [1, 3]
+    const { video, root, container } = setup({
+      segments: makeSegments(3), loop: true, offset: 0, beatDuration: 0.5,
+      loopMode: 'multi', loopSegmentIds: ids,
+    })
+    act(() => { void video.play() })
+    step()
+    act(() => {
+      for (let i = 0; i < 18; i++) last!.stepBeat(1, 'preserve')
+    })
+    frame()
+    expect(video.currentTime).toBeCloseTo(9)
+    fireSeeked(video)
+    expect(video.paused).toBe(false)
+    expect(ids).toEqual([1, 3])
+    act(() => root.unmount())
+    container.remove()
+  })
+
+  it('seeked 的解码帧稍早于目标拍时仍循环所请求的拍', () => {
+    const { video, root, container } = setup({
+      segments: makeSegments(), loop: true, offset: 0, beatDuration: 0.5,
+      loopMode: 'current',
+    })
+    act(() => { void video.play() })
+    step()
+    act(() => {
+      for (let i = 0; i < 3; i++) last!.stepBeat(1, 'preserve')
+      video.currentTime = 1.499999
+    })
+    fireSeeked(video)
+    const backs = collectLoopBacks(video, 60)
+    expect(backs.length).toBeGreaterThan(0)
+    expect(backs.every((time) => near(time, 1))).toBe(true)
+    act(() => root.unmount())
+    container.remove()
+  })
+
+  it('逐拍尚未完成时另一次拖拽定位可覆盖逐拍目标', () => {
+    const { video, root, container } = setup({
+      segments: makeSegments(), loop: true, offset: 0, beatDuration: 0.5,
+      loopMode: 'current',
+    })
+    act(() => { void video.play() })
+    step()
+    act(() => {
+      last!.stepBeat(1, 'preserve')
+      video.currentTime = 5
+    })
+    fireSeeked(video)
+    const backs = collectLoopBacks(video, 60)
+    expect(backs.length).toBeGreaterThan(0)
+    expect(backs.every((time) => near(time, 4.5))).toBe(true)
+    act(() => root.unmount())
     container.remove()
   })
 })

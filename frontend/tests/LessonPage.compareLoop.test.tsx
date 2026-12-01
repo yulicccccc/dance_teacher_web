@@ -9,20 +9,19 @@ import { useLessonStore, type LoopMode } from '../src/store/lessonStore'
 const useBeatSyncSpy = vi.hoisted(() =>
   vi.fn(() => ({ beatIndex: 1, pulse: false, activeSegment: 1, stepBeat: vi.fn() })),
 )
+const stepBeatSpy = vi.hoisted(() => vi.fn())
 
 vi.mock('../src/hooks/useBeatSync', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/hooks/useBeatSync')>()),
   useBeatSync: useBeatSyncSpy,
 }))
 
+const progressMethods = vi.hoisted(() => ({
+  getCourse: vi.fn(), saveCourse: vi.fn(async () => {}),
+  updateProgress: vi.fn(async () => {}), markLearned: vi.fn(async () => {}),
+}))
 vi.mock('../src/hooks/useLocalProgress', () => ({
-  useLocalProgress: () => ({
-    ready: false,
-    getCourse: vi.fn(),
-    saveCourse: vi.fn(),
-    updateProgress: vi.fn(),
-    markLearned: vi.fn(),
-  }),
+  useLocalProgress: () => ({ ready: true, ...progressMethods }),
 }))
 
 vi.mock('../src/hooks/usePlayPauseSync', () => ({ usePlayPauseSync: vi.fn() }))
@@ -42,8 +41,14 @@ vi.mock('../src/components/CompareMode', () => ({
   default: () => createElement('div', { 'data-testid': 'compare-mode' }),
 }))
 vi.mock('../src/components/ControlBar', () => ({
-  default: ({ onCompare }: { onCompare: () => void }) =>
+  default: ({ onCompare, onStepBeat }: {
+    onCompare: () => void
+    onStepBeat: (direction: 1 | -1) => void
+  }) => createElement('div', null,
     createElement('button', { 'data-testid': 'open-compare', onClick: onCompare }, '对照练习'),
+    createElement('button', { 'data-testid': 'previous-beat', onClick: () => onStepBeat(-1) }, '上一拍'),
+    createElement('button', { 'data-testid': 'next-beat', onClick: () => onStepBeat(1) }, '下一拍'),
+  ),
 }))
 
 import LessonPage from '../src/pages/LessonPage'
@@ -85,6 +90,7 @@ async function renderLesson(loopMode: LoopMode) {
   act(() => button.click())
 
   return {
+    container,
     latestBeatSyncArgs: useBeatSyncSpy.mock.calls.at(-1)!,
     cleanup: () => {
       act(() => root.unmount())
@@ -94,7 +100,29 @@ async function renderLesson(loopMode: LoopMode) {
 }
 
 describe('LessonPage — 对照录制保留循环', () => {
-  beforeEach(() => useBeatSyncSpy.mockClear())
+  beforeEach(() => {
+    progressMethods.getCourse.mockImplementation(() => ({ progress: useLessonStore.getState() }))
+    stepBeatSpy.mockClear()
+    useBeatSyncSpy.mockClear()
+    useBeatSyncSpy.mockImplementation(() => ({
+      beatIndex: 1, pulse: false, activeSegment: 1, stepBeat: stepBeatSpy,
+    }))
+  })
+
+  it('retains the mounted teacher without display:none and routes beat buttons through preserve', async () => {
+    const { container, cleanup } = await renderLesson('single')
+    const teacher = container.querySelector('[data-testid="teacher-video"]') as HTMLVideoElement
+    const mediaSink = teacher.parentElement!
+    expect(mediaSink.getAttribute('aria-hidden')).toBe('true')
+    expect(mediaSink.hasAttribute('inert')).toBe(true)
+    expect(getComputedStyle(mediaSink).display).not.toBe('none')
+    expect(getComputedStyle(mediaSink).width).toBe('1px')
+    act(() => (container.querySelector('[data-testid="previous-beat"]') as HTMLButtonElement).click())
+    act(() => (container.querySelector('[data-testid="next-beat"]') as HTMLButtonElement).click())
+    expect(stepBeatSpy.mock.calls).toEqual([[-1, 'preserve'], [1, 'preserve']])
+    expect(useLessonStore.getState().loopEnabled).toBe(true)
+    cleanup()
+  })
 
   for (const mode of ['current', 'front', 'back', 'single', 'multi', 'ab'] as const) {
     it(`${mode} 模式进入对照练习后循环引擎仍保持 active`, async () => {

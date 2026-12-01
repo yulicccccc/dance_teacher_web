@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest'
+import { describe, it, expect, beforeEach, vi } from 'vitest'
 import {
   loadStore,
   saveStore,
@@ -192,5 +192,26 @@ describe('useLocalProgress persistence (P0-9)', () => {
   it('returns an empty store when nothing is persisted', async () => {
     const loaded = await loadStore()
     expect(loaded.courses).toEqual({})
+  })
+
+  it('preserves separately saved courses from two stale tab snapshots', async () => {
+    const a = await loadStore()
+    const b = await loadStore()
+    a.courses.first = course('first', smallResult(), progress({ currentSegment: 3 }))
+    b.courses.second = course('second', smallResult(), progress({ currentSegment: 5 }))
+    expect(await saveStore(a)).toBe(true)
+    expect(await saveStore(b)).toBe(true)
+    const saved = await loadStore()
+    expect(saved.courses.first.progress.currentSegment).toBe(3)
+    expect(saved.courses.second.progress.currentSegment).toBe(5)
+  })
+
+  it('keeps the real result inline if IndexedDB rejects the write', async () => {
+    const open = vi.spyOn(indexedDB, 'open').mockImplementation(() => { throw Error('blocked') })
+    try {
+      const result = bigResult()
+      expect(await saveStore({ version: 1, courses: { fail: course('fail', result, progress()) } })).toBe(true)
+      expect((await loadStore()).courses.fail.result).toEqual(result)
+    } finally { open.mockRestore() }
   })
 })

@@ -10,7 +10,8 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from .core.config import CORS_ORIGINS, ensure_dirs
 from .core.errors import AppError, app_error_handler
-from .routers import analysis, upload
+from .routers import analysis, diagnostics, stems, upload
+from .services.stem_job_manager import stem_job_manager
 
 ensure_dirs()
 
@@ -61,7 +62,16 @@ async def lifespan(app: FastAPI):
         warmup()
     except Exception:
         pass
-    yield
+    # Optional Stem worker has an independent lifecycle. It must never delay
+    # readiness or turn a usable core lesson into a failed analysis task.
+    try:
+        stem_job_manager.start()
+    except Exception:
+        pass
+    try:
+        yield
+    finally:
+        stem_job_manager.close()
 
 
 app = FastAPI(title="舞蹈老师 API", version=APP_VERSION, lifespan=lifespan)
@@ -78,6 +88,8 @@ app.add_exception_handler(AppError, app_error_handler)
 
 app.include_router(upload.router)
 app.include_router(analysis.router)
+app.include_router(diagnostics.router)
+app.include_router(stems.router)
 
 
 @app.get("/health")

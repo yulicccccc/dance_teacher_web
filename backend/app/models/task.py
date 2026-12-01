@@ -6,11 +6,22 @@ non-serializable runtime fields and convert to the wire schemas on demand.
 """
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import List, Optional
 
+from pydantic import BaseModel
+
 from ..schemas.analysis import AnalysisResult, Segment, TaskStatus
+
+
+class RhythmCheckpoint(BaseModel):
+    """Only the previous grid, not the task's media or analysis lifecycle."""
+
+    bpm: float
+    confidence: float
+    beat_times: List[float]
+    segments: List[Segment]
+    beat_low_confidence: bool
 
 
 @dataclass
@@ -30,6 +41,8 @@ class AnalysisTask:
     segments: List[Segment] = field(default_factory=list)
     created_at: str = ""
     beat_low_confidence: bool = False
+    rhythm_revision: Optional[str] = None
+    rhythm_checkpoint: Optional[RhythmCheckpoint] = None
 
     def to_status(self) -> TaskStatus:
         result = self.to_result() if self.status == "done" else None
@@ -51,6 +64,8 @@ class AnalysisTask:
             createdAt=self.created_at,
             segments=self.segments,
             beatLowConfidence=self.beat_low_confidence,
+            rhythm_revision=self.rhythm_revision,
+            can_undo_rhythm=self.rhythm_checkpoint is not None,
         )
 
     def to_dict(self) -> dict:
@@ -70,10 +85,13 @@ class AnalysisTask:
             "segments": [s.model_dump() for s in self.segments],
             "created_at": self.created_at,
             "beat_low_confidence": self.beat_low_confidence,
+            "rhythm_revision": self.rhythm_revision,
+            "rhythm_checkpoint": self.rhythm_checkpoint.model_dump() if self.rhythm_checkpoint else None,
         }
 
     @classmethod
     def from_dict(cls, data: dict) -> "AnalysisTask":
+        checkpoint = data.get("rhythm_checkpoint")
         return cls(
             task_id=data["task_id"],
             status=data.get("status", "queued"),
@@ -90,4 +108,6 @@ class AnalysisTask:
             segments=[Segment(**s) for s in data.get("segments", [])],
             created_at=data.get("created_at", ""),
             beat_low_confidence=data.get("beat_low_confidence", False),
+            rhythm_revision=data.get("rhythm_revision"),
+            rhythm_checkpoint=RhythmCheckpoint.model_validate(checkpoint) if checkpoint else None,
         )

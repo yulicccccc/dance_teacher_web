@@ -1,5 +1,5 @@
 #!/bin/bash
-# 舞蹈老师本地版：用与网页部署相同的 Docker 镜像启动前后端。
+# 舞蹈老师本地版：Docker 正常时使用容器，否则复用项目现有本机环境。
 
 set -Eeuo pipefail
 
@@ -31,7 +31,7 @@ wait_for_docker() {
     return 1
   fi
 
-  if docker info >/dev/null 2>&1; then
+  if python3 "$APP_DIR/scripts/local/start_native.py" --docker-ready; then
     return 0
   fi
 
@@ -39,7 +39,7 @@ wait_for_docker() {
     echo "Docker Desktop 还没运行，正在替你打开……"
     open -gja Docker
     for _attempt in $(seq 1 60); do
-      if docker info >/dev/null 2>&1; then
+      if python3 "$APP_DIR/scripts/local/start_native.py" --docker-ready; then
         echo "Docker 已就绪。"
         return 0
       fi
@@ -67,6 +67,16 @@ read_server_version() {
 }
 
 print_banner
+# Check the engine with a timeout before the legacy Docker path can block.
+# The fallback uses the same backend/data and built frontend; no dependency
+# downloads or installation are performed during a Finder launch.
+NATIVE_EXIT=0
+python3 "$APP_DIR/scripts/local/start_native.py" --root "$APP_DIR" --port "$APP_PORT" || NATIVE_EXIT=$?
+if [ "$NATIVE_EXIT" -eq 0 ]; then
+  exit 0
+elif [ "$NATIVE_EXIT" -ne 1 ]; then
+  exit "$NATIVE_EXIT"
+fi
 wait_for_docker
 
 RUNNING_CONTAINER="$("${COMPOSE_CMD[@]}" ps --quiet app 2>/dev/null || true)"

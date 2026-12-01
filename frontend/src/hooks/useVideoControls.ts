@@ -1,4 +1,5 @@
 import { useCallback, useRef } from 'react'
+import { stage0aDiagnostics } from '../perf/performanceDiagnostics'
 
 /**
  * Thin wrapper around the underlying <video> element. Slow-motion, seeking and
@@ -25,7 +26,10 @@ export function useVideoControls() {
 
   const seek = useCallback((t: number) => {
     const v = videoRef.current
-    if (v) v.currentTime = t
+    if (v) {
+      stage0aDiagnostics.markSeekIntent('user-or-navigation', v.currentTime, t)
+      v.currentTime = t
+    }
   }, [])
 
   const setRate = useCallback((r: number) => {

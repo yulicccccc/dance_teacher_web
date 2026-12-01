@@ -80,6 +80,8 @@ function makeVideo() {
   let current = 0
   const timeLog: number[] = []
   const video = document.createElement('video') as HTMLVideoElement & { __timeLog: number[] }
+  // This harness advances playback frames, so model a playing media element.
+  Object.defineProperty(video, 'paused', { configurable: true, get: () => false })
   Object.defineProperty(video, 'currentTime', {
     configurable: true,
     get: () => current,
@@ -231,7 +233,7 @@ describe('QA 独立回归 — 单节循环上升沿（工程师用例未覆盖�
   })
 })
 
-describe('QA 独立回归 — BeatOverlay 数拍字移位到左上角', () => {
+describe('QA 独立回归 — BeatOverlay 数拍字固定在右上角', () => {
   function renderOverlay(beatIndex: number) {
     const container = document.createElement('div')
     document.body.appendChild(container)
@@ -242,15 +244,15 @@ describe('QA 独立回归 — BeatOverlay 数拍字移位到左上角', () => {
     return { container, root }
   }
 
-  it('根容器 className 改为左上角定位（top-0 left-0 items-start），不再居中', () => {
+  it('根容器固定右上角（top-0 right-0 items-end），不再随长圆点列移出画面', () => {
     const { container, root } = renderOverlay(3)
     const rootBox = container.querySelector('div')
     expect(rootBox).not.toBeNull()
     const cls = (rootBox as HTMLElement).className
-    // 新位置类：左上角 + 顶部对齐
+    // 数拍锚点固定右上角，不能镜像整条长圆点布局。
     expect(cls).toContain('top-0')
-    expect(cls).toContain('left-0')
-    expect(cls).toContain('items-start')
+    expect(cls).toContain('right-0')
+    expect(cls).toContain('items-end')
     expect(cls).toContain('p-4')
     // 旧的居中类必须消失
     expect(cls).not.toContain('inset-0')

@@ -91,6 +91,8 @@ function makeVideo() {
   let current = 0
   const timeLog: number[] = []
   const video = document.createElement('video') as HTMLVideoElement & { __timeLog: number[] }
+  // This harness advances playback frames, so model a playing media element.
+  Object.defineProperty(video, 'paused', { configurable: true, get: () => false })
   Object.defineProperty(video, 'currentTime', {
     configurable: true,
     get: () => current,

@@ -4,86 +4,137 @@ interface Props {
   beatIndex: number // 1..8 (0 = none yet)
   pulse: boolean
   total?: number
-  /** Mirror the overlay horizontally (dance-studio mirror view). */
+  /** Selected practice section; independent from the current 1–8 beat. */
+  currentSegment?: number
+  /** Mirror the count and beat dots, never the section-navigation layout. */
   mirror?: boolean
-  /** Click a beat dot to jump; receives the 0-based dot index. */
+  /** Click a section dot to jump; receives the 0-based section index. */
   onDotClick?: (segmentIndex: number) => void
 }
 
 /**
  * Visual beat counter overlaid on the video (PRD P0-7). Shows the current
- * 1..8 count big in the center plus a row of dots with the active beat
- * highlighted and scaling on each pulse — the "dance-studio counting" feel.
+ * 1..8 count in a bounded top-right area. Beat dots and section navigation are
+ * separate: a long song must never push a mirrored count outside the video.
  */
 export default function BeatOverlay({
   beatIndex,
   pulse,
   total = 8,
+  currentSegment,
   mirror = false,
   onDotClick,
 }: Props) {
   return (
     <Box
-      className="absolute top-0 left-0 p-4 pointer-events-none flex flex-col items-start"
-      // Mirror the whole overlay so the count/dots line up with the mirrored
-      // video. The digits flip too — that is the intended mirror view. Applied
-      // via an inline `style` (not `sx`) so it is a plain `scaleX(-1)` that the
-      // runtime and tests can read directly off the element.
+      className="absolute top-0 right-0 p-4 pointer-events-none flex flex-col items-end"
+      data-testid="beat-overlay"
       style={{
         textShadow: '0 2px 12px rgba(0,0,0,0.6)',
-        transform: mirror ? 'scaleX(-1)' : 'none',
+        width: '20rem',
+        maxWidth: '100%',
+        boxSizing: 'border-box',
+        paddingRight: '3.5rem',
       }}
     >
       <Box
-        className="font-bold select-none"
+        data-testid="beat-count-mirror"
+        style={{ transform: mirror ? 'scaleX(-1)' : 'none' }}
+      >
+        <Box
+          data-testid="beat-count"
+          className="font-bold select-none"
+          style={{
+            fontSize: 'clamp(2.5rem, 8vw, 6rem)',
+            lineHeight: 1,
+            color: '#fff',
+            transform: pulse ? 'scale(1.25)' : 'scale(1)',
+            transition: 'transform 200ms ease-out',
+          }}
+        >
+          {beatIndex > 0 ? beatIndex : ''}
+        </Box>
+      </Box>
+      <Stack
+        direction="row"
+        spacing={1}
+        className="mt-2"
+        data-testid="beat-dots"
+        aria-hidden="true"
         style={{
-          fontSize: '6rem',
-          color: '#fff',
-          transform: pulse ? 'scale(1.25)' : 'scale(1)',
-          transition: 'transform 200ms ease-out',
+          transform: mirror ? 'scaleX(-1)' : 'none',
+          maxWidth: '100%',
         }}
       >
-        {beatIndex > 0 ? beatIndex : ''}
-      </Box>
-      <Stack direction="row" spacing={1} className="mt-4">
-        {Array.from({ length: total }).map((_, i) => {
+        {Array.from({ length: 8 }).map((_, i) => {
           const on = i + 1 === beatIndex
-          const clickable = typeof onDotClick === 'function'
           return (
             <Box
               key={i}
-              className="rounded-full"
-              onClick={
-                clickable
-                  ? (event) => {
-                      event.stopPropagation()
-                      onDotClick(i)
-                    }
-                  : undefined
-              }
-              onDoubleClick={
-                clickable
-                  ? (event) => {
-                      event.preventDefault()
-                      event.stopPropagation()
-                    }
-                  : undefined
-              }
+              data-beat-dot={i + 1}
+              data-active={on ? 'true' : 'false'}
               sx={{
                 width: 14,
                 height: 14,
+                borderRadius: '50%',
                 background: on ? '#22d3ee' : 'rgba(255,255,255,0.3)',
                 transform: on && pulse ? 'scale(1.4)' : 'scale(1)',
                 transition: 'transform 200ms ease-out',
-                // Dots are clickable even though the overlay is pointer-events
-                // none; re-enable events only on the dots themselves.
-                pointerEvents: clickable ? 'auto' : 'none',
-                cursor: clickable ? 'pointer' : 'default',
               }}
             />
           )
         })}
       </Stack>
+      {onDotClick && total > 0 && (
+        <Box sx={{ mt: 1, width: '100%', minWidth: 0 }}>
+          <Box component="span" sx={{ color: '#fff', fontSize: 12 }}>
+            小节快速跳转{currentSegment ? ` · ${currentSegment}/${total}` : ''}
+          </Box>
+          <Box
+            data-testid="section-navigation"
+            role="group"
+            aria-label="小节快速跳转"
+            onClick={(event) => event.stopPropagation()}
+            onDoubleClick={(event) => {
+              event.preventDefault()
+              event.stopPropagation()
+            }}
+            style={{
+              display: 'flex',
+              gap: 8,
+              width: '100%',
+              maxWidth: '100%',
+              overflowX: 'auto',
+              pointerEvents: 'auto',
+              paddingTop: 4,
+              // Keep the horizontal scrollbar below the small section buttons.
+              paddingBottom: 20,
+            }}
+          >
+            {Array.from({ length: total }).map((_, i) => (
+              <Box
+                component="button"
+                type="button"
+                key={i}
+                className="rounded-full"
+                aria-label={`跳到第 ${i + 1} 小节`}
+                aria-current={i + 1 === currentSegment ? 'true' : undefined}
+                title={`第 ${i + 1} 小节`}
+                onClick={() => onDotClick(i)}
+                sx={{
+                  flexShrink: 0,
+                  width: 14,
+                  height: 14,
+                  p: 0,
+                  border: 0,
+                  background: i + 1 === currentSegment ? '#22d3ee' : 'rgba(255,255,255,0.3)',
+                  cursor: 'pointer',
+                }}
+              />
+            ))}
+          </Box>
+        </Box>
+      )}
     </Box>
   )
 }

@@ -7,13 +7,16 @@ import {
   type RefObject,
 } from 'react'
 import type { Segment, ABLoop } from '../types/api'
+import { stage0aDiagnostics } from '../perf/performanceDiagnostics'
+
+export type BeatStepBehavior = 'freeze' | 'preserve'
 
 interface SyncResult {
   beatIndex: number // 1..8 (0 = none yet)
   pulse: boolean // transient flag for the beat pulse animation
   activeSegment: number // 1-based segment currently playing
-  /** Seek to the adjacent beat (dir=1 next, dir=-1 previous) and pause there. */
-  stepBeat: (dir: 1 | -1) => void
+  /** Seek to the adjacent beat; mouse inspection freezes, keyboard preserves playback. */
+  stepBeat: (dir: 1 | -1, behavior?: BeatStepBehavior) => void
 }
 
 export interface BeatLocator {
@@ -81,6 +84,13 @@ export function locateBeat(
 const LOOP_EPS = 1e-3
 /** Epsilon for the custom A→B loop boundary detection (same order as LOOP_EPS). */
 const AB_LOOP_EPS = 1e-3
+/**
+ * Last-resort expiry for a programmatic-seek guard when a browser omits the
+ * matching `seeked` event. Normal media seeks settle far sooner; the generous
+ * window prevents a delayed event under camera/canvas load from being mistaken
+ * for a user scrub, while still avoiding a permanently stuck guard.
+ */
+const LOOP_SEEK_GUARD_TIMEOUT_MS = 5_000
 export function computeLoopSegment(
   segments: Segment[],
   prevTime: number,
@@ -259,6 +269,21 @@ export interface LoopBlock {
 
 export type LoopEngineMode = 'current' | 'front' | 'back' | 'single' | 'multi'
 
+function diagnosticLoopKind(mode: LoopEngineMode) {
+  switch (mode) {
+    case 'current':
+      return 'loop-current' as const
+    case 'front':
+      return 'loop-front' as const
+    case 'back':
+      return 'loop-back' as const
+    case 'multi':
+      return 'loop-multi' as const
+    default:
+      return 'loop-single' as const
+  }
+}
+
 /** Group selected segment ids into contiguous blocks in timeline order. */
 export function buildLoopBlocks(segments: Segment[], ids: number[]): LoopBlock[] {
   if (ids.length === 0 || segments.length === 0) return []
@@ -394,6 +419,7 @@ export function useBeatSync(
   // jumps and cascaded backward.
   const seekingForLoopRef = useRef(false)
   const loopSeekLandingRef = useRef<number | null>(null)
+  const loopSeekStartedAtRef = useRef<number | null>(null)
   // Tracks the previous-frame value of `loopRef` so we can detect the *rising
   // edge* of "single-segment loop" enable. On that edge we immediately lock
   // `loopTargetRef` to the segment the playhead is currently IN (from
@@ -468,6 +494,10 @@ export function useBeatSync(
   // mis-classify each other's seeks (T3 hardening).
   const seekingForAbRef = useRef(false)
   const abSeekLandingRef = useRef<number | null>(null)
+  const abSeekStartedAtRef = useRef<number | null>(null)
+  // Keep the exact requested beat until its asynchronous seek settles. A
+  // decoded frame just before the beat must not re-lock the preceding beat.
+  const stepSeekTargetRef = useRef<number | null>(null)
 
   useEffect(() => {
     const video = videoRef.current
@@ -511,6 +541,15 @@ export function useBeatSync(
         }
         loopIterationRef.current = 0
         loopExhaustedRef.current = false
+        // An explicit navigation supersedes any older in-flight loop seek.
+        // Otherwise that stale guard could swallow this navigation's seeked.
+        seekingForLoopRef.current = false
+        loopSeekLandingRef.current = null
+        loopSeekStartedAtRef.current = null
+        seekingForAbRef.current = false
+        abSeekLandingRef.current = null
+        abSeekStartedAtRef.current = null
+        stepSeekTargetRef.current = null
         forcedTargetAwaitingSeekRef.current = null
         if (forceLoopTargetRef) forceLoopTargetRef.current = null
         prevTimeRef.current = t
@@ -535,12 +574,14 @@ export function useBeatSync(
           // and cascade backward through the timeline. (multi: the new target was
           // already set synchronously inside `tick`.)
           seekingForLoopRef.current = false
+          loopSeekStartedAtRef.current = null
           prevTimeRef.current = t
         } else if (seekingForAbRef.current || isAbLanding) {
           // This is the custom A→B loop's OWN programmatic seek-back. Isolated
           // from the single/multi loop guard so the two never mis-classify each
           // other's seeks (T3 hardening).
           seekingForAbRef.current = false
+          abSeekStartedAtRef.current = null
           prevTimeRef.current = t
         } else {
           // Genuine user seek (or initial navigation): re-lock the single / multi
@@ -548,13 +589,21 @@ export function useBeatSync(
           // mode we also re-anchor the cursor onto the selected segment containing
           // the new position (manual seek re-anchor). Using the same time for
           // prev/cur yields no crossed boundary, so no phantom pulse either.
+          const stepTarget = stepSeekTargetRef.current
+          const userTime =
+            stepTarget !== null && Math.abs(t - stepTarget) <= landingTolerance
+              ? stepTarget
+              : t
+          stepSeekTargetRef.current = null
           loopSeekLandingRef.current = null
           abSeekLandingRef.current = null
+          loopSeekStartedAtRef.current = null
+          abSeekStartedAtRef.current = null
           prevTimeRef.current = t
           if (loopRef.current) {
-            const loc = locateBeat(segments, t, t)
+            const loc = locateBeat(segments, userTime, userTime)
             loopTargetRef.current = loc.activeSegment || null
-            if (loopModeRef.current === 'current') currentBeatTargetTimeRef.current = t
+            if (loopModeRef.current === 'current') currentBeatTargetTimeRef.current = userTime
             preferredMultiTargetRef.current = null
             anchorMultiTarget(loc.activeSegment)
           }
@@ -565,12 +614,23 @@ export function useBeatSync(
       }
     }
     video.addEventListener('seeked', onSeeked)
+    let reachedMediaEnd = false
+    const onEnded = () => { reachedMediaEnd = true }
+    video.addEventListener('ended', onEnded)
 
     const tick = () => {
       const v = videoRef.current
+      const mediaJustEnded = reachedMediaEnd
+      reachedMediaEnd = false
       if (v) {
         const cur = v.currentTime
         const prev = prevTimeRef.current
+        // Native playback can pause at EOF before the next animation frame.
+        // Only a fresh ended event may resume a paused element.
+        const canWrap = !v.paused || (mediaJustEnded && v.ended)
+        const mediaEnd = Number.isFinite(v.duration) && v.duration > 0
+          ? v.duration
+          : Infinity
         // Consume an explicit list-click target before any old loop clamp can
         // pull the playhead back to the previous segment.
         if (forceLoopTargetRef && forceLoopTargetRef.current !== null) {
@@ -597,24 +657,48 @@ export function useBeatSync(
           0.1,
           Math.min(0.35, beatDurationRef.current / 2),
         )
-        // A real browser can occasionally omit or duplicate `seeked`. Retain
-        // the expected landing briefly (to absorb duplicates), then clear the
-        // in-flight guard once ordinary playback has moved safely away.
+        // A real browser can deliver `seeked` after playback has already moved
+        // well beyond the requested landing (especially while camera/canvas
+        // work blocks the main thread). Never clear an in-flight guard merely
+        // because of that distance: doing so makes the delayed `seeked` look
+        // like a user scrub and can re-lock a padded loop to the prior section.
+        // Once the matching event consumes the guard, retain the landing only
+        // long enough to absorb duplicate events. A conservative watchdog is
+        // the fallback for the rare browser that omits `seeked` entirely.
+        const seekGuardNow = performance.now()
         if (
+          seekingForLoopRef.current &&
+          loopSeekStartedAtRef.current !== null &&
+          !v.seeking &&
+          seekGuardNow - loopSeekStartedAtRef.current >= LOOP_SEEK_GUARD_TIMEOUT_MS
+        ) {
+          seekingForLoopRef.current = false
+          loopSeekLandingRef.current = null
+          loopSeekStartedAtRef.current = null
+        } else if (
+          !seekingForLoopRef.current &&
           loopSeekLandingRef.current !== null &&
           !v.seeking &&
           Math.abs(cur - loopSeekLandingRef.current) > landingTolerance
         ) {
           loopSeekLandingRef.current = null
-          seekingForLoopRef.current = false
         }
         if (
+          seekingForAbRef.current &&
+          abSeekStartedAtRef.current !== null &&
+          !v.seeking &&
+          seekGuardNow - abSeekStartedAtRef.current >= LOOP_SEEK_GUARD_TIMEOUT_MS
+        ) {
+          seekingForAbRef.current = false
+          abSeekLandingRef.current = null
+          abSeekStartedAtRef.current = null
+        } else if (
+          !seekingForAbRef.current &&
           abSeekLandingRef.current !== null &&
           !v.seeking &&
           Math.abs(cur - abSeekLandingRef.current) > landingTolerance
         ) {
           abSeekLandingRef.current = null
-          seekingForAbRef.current = false
         }
         // Inactive engine: do NOT issue any loop/AB seek+play — just keep the
         // previous-frame time fresh so reactivating never spawns a phantom
@@ -711,6 +795,7 @@ export function useBeatSync(
             // segment can never re-trigger a padded loop and cascade backward.
             if (
               !loopExhaustedRef.current &&
+              canWrap &&
               !v.seeking &&
               !seekingForAbRef.current &&
               cur + AB_LOOP_EPS >= ab.bTime
@@ -727,6 +812,13 @@ export function useBeatSync(
                 // never cross-talks with the single/multi loop guard (T3).
                 seekingForAbRef.current = true
                 abSeekLandingRef.current = ab.aTime
+                abSeekStartedAtRef.current = performance.now()
+                stage0aDiagnostics.markLoopSeek(
+                  'loop-ab',
+                  ab.bTime,
+                  cur,
+                  ab.aTime,
+                )
                 v.currentTime = ab.aTime
                 // A programmatic seek pauses the element internally; resume so the
                 // loop keeps running instead of freezing on the seam.
@@ -784,11 +876,14 @@ export function useBeatSync(
                   segments,
                   beatDurationRef.current,
                 )
+                const loopEnd = Math.min(bounds.loopEnd, mediaEnd)
                 if (
+                  loopEnd > bounds.loopStart &&
                   !loopExhaustedRef.current &&
+                  canWrap &&
                   !v.seeking &&
                   !seekingForLoopRef.current &&
-                  cur + LOOP_EPS >= bounds.loopEnd
+                  cur + LOOP_EPS >= loopEnd
                 ) {
                   loopIterationRef.current += 1
                   const reached =
@@ -807,6 +902,13 @@ export function useBeatSync(
                       : bounds
                     seekingForLoopRef.current = true
                     loopSeekLandingRef.current = nextBounds.loopStart
+                    loopSeekStartedAtRef.current = performance.now()
+                    stage0aDiagnostics.markLoopSeek(
+                      'loop-multi',
+                      loopEnd,
+                      cur,
+                      nextBounds.loopStart,
+                    )
                     v.currentTime = nextBounds.loopStart
                     void v.play().catch(() => undefined)
                     newPrev = nextBounds.loopStart - 0.001
@@ -846,13 +948,15 @@ export function useBeatSync(
                   )
                 }
               }
+              const loopEnd = Math.min(bounds?.loopEnd ?? Infinity, mediaEnd)
               if (
                 bounds &&
-                bounds.loopEnd > bounds.loopStart &&
+                loopEnd > bounds.loopStart &&
                 !loopExhaustedRef.current &&
+                canWrap &&
                 !v.seeking &&
                 !seekingForLoopRef.current &&
-                cur + LOOP_EPS >= bounds.loopEnd
+                cur + LOOP_EPS >= loopEnd
               ) {
                 loopIterationRef.current += 1
                 const reached =
@@ -861,6 +965,13 @@ export function useBeatSync(
                 if (!reached) {
                   seekingForLoopRef.current = true
                   loopSeekLandingRef.current = bounds.loopStart
+                  loopSeekStartedAtRef.current = performance.now()
+                  stage0aDiagnostics.markLoopSeek(
+                    diagnosticLoopKind(loopModeRef.current),
+                    loopEnd,
+                    cur,
+                    bounds.loopStart,
+                  )
                   v.currentTime = bounds.loopStart
                   void v.play().catch(() => undefined)
                   newPrev = bounds.loopStart - 0.001
@@ -879,6 +990,8 @@ export function useBeatSync(
             loopIdsKeyRef.current = ''
             loopSeekLandingRef.current = null
             abSeekLandingRef.current = null
+            loopSeekStartedAtRef.current = null
+            abSeekStartedAtRef.current = null
             seekingForLoopRef.current = false
             seekingForAbRef.current = false
             loopExhaustedRef.current = false
@@ -894,6 +1007,7 @@ export function useBeatSync(
 
     return () => {
       video.removeEventListener('seeked', onSeeked)
+      video.removeEventListener('ended', onEnded)
       if (rafRef.current) cancelAnimationFrame(rafRef.current)
       if (pulseTimer.current) window.clearTimeout(pulseTimer.current)
     }
@@ -906,6 +1020,7 @@ export function useBeatSync(
     loopExhaustedRef.current = false
     seekingForAbRef.current = false
     abSeekLandingRef.current = null
+    abSeekStartedAtRef.current = null
   }, [abConfigKey])
 
   // Re-arm the custom A→B loop when it is enabled but the playhead is already
@@ -928,10 +1043,18 @@ export function useBeatSync(
       ab.bTime > ab.aTime &&
       video.currentTime > ab.bTime
     ) {
+      const wasPlaying = !video.paused
       seekingForAbRef.current = true
       abSeekLandingRef.current = ab.aTime
+      abSeekStartedAtRef.current = performance.now()
+      stage0aDiagnostics.markLoopSeek(
+        'loop-ab',
+        ab.bTime,
+        video.currentTime,
+        ab.aTime,
+      )
       video.currentTime = ab.aTime
-      void video.play().catch(() => undefined)
+      if (wasPlaying) void video.play().catch(() => undefined)
     }
   }, [abConfigKey, active, videoRef])
 
@@ -954,8 +1077,11 @@ export function useBeatSync(
     loopCursorRef.current = 0
     loopIdsKeyRef.current = ''
     forcedTargetAwaitingSeekRef.current = null
+    stepSeekTargetRef.current = null
     loopSeekLandingRef.current = null
     abSeekLandingRef.current = null
+    loopSeekStartedAtRef.current = null
+    abSeekStartedAtRef.current = null
     seekingForLoopRef.current = false
     seekingForAbRef.current = false
     loopExhaustedRef.current = false
@@ -991,13 +1117,11 @@ export function useBeatSync(
    * dir = -1 → the previous beat strictly before the current time (clamped to
    *            the first beat when already at/ahead of the grid start).
    *
-   * Intentionally does NOT touch `seekingForLoopRef`: the resulting `seeked`
-   * event is treated by `onSeeked` as a genuine user seek, which re-locks the
-   * single-segment loop target onto the new beat's segment — the same
-   * (desired) behavior as dragging the scrubber.
+   * Re-lock before assigning currentTime: rapid seeks may coalesce their
+   * seeked events, and an older loop-back must not swallow this user action.
    */
   const stepBeat = useCallback(
-    (dir: 1 | -1) => {
+    (dir: 1 | -1, behavior: BeatStepBehavior = 'freeze') => {
       const v = videoRef.current
       if (!v || segments.length === 0) return
       // Global ascending list of beat timestamps across all segments.
@@ -1014,10 +1138,40 @@ export function useBeatSync(
         const rev = [...beats].reverse().find((b) => b < t - EPS)
         target = rev ?? beats[0]
       }
+      seekingForLoopRef.current = false
+      seekingForAbRef.current = false
+      loopSeekLandingRef.current = null
+      abSeekLandingRef.current = null
+      loopSeekStartedAtRef.current = null
+      abSeekStartedAtRef.current = null
+      forcedTargetAwaitingSeekRef.current = null
+      if (forceLoopTargetRef) forceLoopTargetRef.current = null
+      stepSeekTargetRef.current = target
+      prevTimeRef.current = target
+      loopIterationRef.current = 0
+      loopExhaustedRef.current = false
+      if (loopRef.current) {
+        const loc = locateBeat(segments, target, target)
+        loopTargetRef.current = loc.activeSegment || null
+        if (loopModeRef.current === 'current') currentBeatTargetTimeRef.current = target
+        preferredMultiTargetRef.current = null
+        if (loopModeRef.current === 'multi') {
+          loopIdsKeyRef.current = loopSegmentIdsRef.current.join(',')
+          loopTargetsRef.current = buildLoopBlocks(segments, loopSegmentIdsRef.current)
+          const index = loopTargetsRef.current.findIndex((block) =>
+            block.segments.some((segment) => segment.index === loc.activeSegment),
+          )
+          if (index >= 0) loopCursorRef.current = index
+        }
+      }
+      stage0aDiagnostics.markSeekIntent('user-or-navigation', t, target)
       v.currentTime = target
-      v.pause()
+      // A native seek already preserves the media's play/pause state. Only
+      // double-click inspection explicitly freezes. Avoiding pause→play here
+      // removes a Safari/media race that could leave keyboard stepping paused.
+      if (behavior === 'freeze') v.pause()
     },
-    [segments, videoRef],
+    [forceLoopTargetRef, segments, videoRef],
   )
 
   return { beatIndex, pulse, activeSegment, stepBeat }

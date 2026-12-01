@@ -3,7 +3,7 @@ import { createRef, type RefObject } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react'
 import { useBeatSync } from '../src/hooks/useBeatSync'
-import { findBeatAt } from '../src/utils/segmentMath'
+import { findBeatAt, resolveABPoint } from '../src/utils/segmentMath'
 import type { Segment, ABLoop } from '../src/types/api'
 
 // Flag the React act() environment so state updates inside rAF flush correctly.
@@ -56,6 +56,7 @@ function makeSegments(): Segment[] {
 // the last entry written during a frame).
 function makeVideo() {
   let current = 0
+  let paused = false
   const timeLog: number[] = []
   const video = document.createElement('video') as HTMLVideoElement & { __timeLog: number[] }
   Object.defineProperty(video, 'currentTime', {
@@ -66,9 +67,18 @@ function makeVideo() {
       timeLog.push(v)
     },
   })
+  Object.defineProperty(video, 'paused', {
+    configurable: true,
+    get: () => paused,
+  })
   video.__timeLog = timeLog
-  video.play = vi.fn(() => Promise.resolve()) as unknown as HTMLMediaElement['play']
-  video.pause = vi.fn() as unknown as HTMLMediaElement['pause']
+  video.play = vi.fn(() => {
+    paused = false
+    return Promise.resolve()
+  }) as unknown as HTMLMediaElement['play']
+  video.pause = vi.fn(() => {
+    paused = true
+  }) as unknown as HTMLMediaElement['pause']
   return { video, timeLog }
 }
 
@@ -153,6 +163,51 @@ describe('findBeatAt — nearest beat <= time (拍子对齐)', () => {
 })
 
 describe('useBeatSync — custom A→B loop (priority over single-segment loop)', () => {
+  it('allows the real clip edges without losing the first and last musical anchors', () => {
+    const segments = makeSegments()
+    segments[0].beats = segments[0].beats.slice(1)
+    expect(resolveABPoint(segments, 0, 20, 'a')).toEqual({ beatTime: 0, globalBeat: 0 })
+    expect(resolveABPoint(segments, 0.25, 20, 'a')?.beatTime).toBe(0)
+    expect(resolveABPoint(segments, 0.5, 20, 'a')?.beatTime).toBe(0.5)
+    expect(resolveABPoint(segments, 19.8, 20, 'b')?.beatTime).toBe(19.5)
+    expect(resolveABPoint(segments, 20, 20, 'b')).toEqual({ beatTime: 20, globalBeat: 0 })
+  })
+
+  it('loops from native media end even when the browser already paused, but not on a paused seek', () => {
+    const { video, timeLog, root, container } = setup({
+      segments: makeSegments(), loop: false, offset: 0, beatDuration: 0.5,
+      abLoop: { enabled: true, aTime: 0, bTime: 20, aBeat: 0, bBeat: 0 },
+    })
+    Object.defineProperty(video, 'ended', { configurable: true, get: () => video.currentTime === 20 })
+    act(() => {
+      video.pause()
+      video.currentTime = 20
+      video.dispatchEvent(new Event('seeked'))
+    })
+    timeLog.length = 0
+    step()
+    expect(timeLog).toEqual([])
+    expect(video.play).not.toHaveBeenCalled()
+
+    for (let repetition = 1; repetition <= 2; repetition++) {
+      act(() => {
+        video.currentTime = 19.9
+        video.dispatchEvent(new Event('seeked'))
+      })
+      step()
+      act(() => {
+        video.currentTime = 20
+        video.pause()
+        video.dispatchEvent(new Event('ended'))
+      })
+      step()
+      expect(video.currentTime).toBe(0)
+      expect(video.play).toHaveBeenCalledTimes(repetition)
+    }
+    act(() => root.unmount())
+    container.remove()
+  })
+
   it('seeks back to aTime when the playhead crosses bTime', () => {
     const ab: ABLoop = { enabled: true, aTime: 2.0, bTime: 6.0, aBeat: 5, bBeat: 13 }
     const { video, timeLog, root, container } = setup({
@@ -201,6 +256,35 @@ describe('useBeatSync — custom A→B loop (priority over single-segment loop)'
     timeLog.length = 0
     step()
     expect(timeLog.some((time) => Math.abs(time - 2.0) < 1e-3)).toBe(true)
+    root.unmount()
+    container.remove()
+  })
+
+  it('does not start playback when a paused range edit re-arms beyond B', () => {
+    const initial: ABLoop = { enabled: true, aTime: 2.0, bTime: 6.0, aBeat: 5, bBeat: 13 }
+    const props = {
+      segments: makeSegments(),
+      loop: false,
+      offset: 0,
+      beatDuration: 0.5,
+      abLoop: initial,
+    }
+    const { videoRef, video, timeLog, root, container } = setup(props)
+    act(() => {
+      video.pause()
+      video.currentTime = 7.0
+    })
+    timeLog.length = 0
+    vi.mocked(video.play).mockClear()
+
+    const edited = { ...initial, bTime: 5.5, bBeat: 12 }
+    act(() => {
+      root.render(<Harness {...props} abLoop={edited} videoRef={videoRef} />)
+    })
+
+    expect(timeLog).toContain(2.0)
+    expect(video.play).not.toHaveBeenCalled()
+    expect(video.paused).toBe(true)
     root.unmount()
     container.remove()
   })
