@@ -43,6 +43,7 @@ import {
 import { buildDemoResult, DEMO_VIDEO_URL } from '../demo/sampleLesson'
 import PerformanceDiagnosticsPanel from '../perf/PerformanceDiagnosticsPanel'
 import MusicSeparation from '../components/MusicSeparation'
+import LessonExport from '../components/LessonExport'
 import { useStemMusic } from '../stems/useStemMusic'
 import { stage0aDiagnostics } from '../perf/performanceDiagnostics'
 import type { AnalysisResult, RecomputeMode, Segment } from '../types/api'
@@ -1111,6 +1112,26 @@ export default function LessonPage() {
               onShowShortcuts={() => setShortcutHelpOpen(true)}
             />
             {!demoResult && <MusicSeparation music={stemMusic} />}
+            {!demoResult && taskId && <LessonExport
+              key={taskId}
+              taskId={taskId}
+              videoName={result.videoName}
+              videoSrc={videoSrc}
+              segments={offsetSegments}
+              mirror={mirror}
+              beatMirror={beatMirror}
+              playbackRate={playbackRate}
+              metronomeEnabled={metronomeEnabled}
+              metronome={{
+                sound: metronomeSound,
+                rate: metronomeRate,
+                volume: metronomeVolume,
+                ...(metronomeRate === 'double' ? { midpoints: metronomeMidpoints } : {}),
+              }}
+              voiceEnabled={voiceEnabled}
+              voiceVolume={voiceVolume}
+              music={stemMusic}
+            />}
           </Box>
         </Box>
       </Container>
